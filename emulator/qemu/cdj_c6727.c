@@ -11,6 +11,7 @@
 #include "qemu/log.h"
 #include "qemu/bswap.h"
 #include "qemu/units.h"
+#include "target/sh4/cpu.h"
 /*
  * The CDJ-2000's DSP: a C6727 (C67x+) that MAIN boots and feeds through its
  * host port (UHPI) in full-address mode. The C67x+ instruction set is a
@@ -327,6 +328,32 @@ static uint64_t hpi_read(void *opaque, hwaddr off, unsigned size)
     return val;
 }
 
+/*
+ * CDJ_DSP_WINDOW_TRACE=1 (research, off by default): one line per write MAIN
+ * makes to the control words, +0x7b00..+0x7d3f and +0x8100..+0x813f, with the
+ * value, the guest time and MAIN's pc and pr, to find who writes a word or to
+ * compare the command streams of two runs.  The window is RAM, so gdb
+ * watchpoints on it stop the guest at every hit; this does not.  The rate
+ * words +0x7bc0 and +0x7bc4 (tempo and jog rewrite them all the time) and
+ * +0x7bd4 are left out.  The counterpart of CDJ_DSP_READ_TRACE.
+ */
+static void window_write_trace(uint32_t wo, uint64_t val, unsigned size)
+{
+    static int trace = -1;
+    CPUState *cs = first_cpu;
+    CPUSH4State *env = cs ? &SUPERH_CPU(cs)->env : NULL;
+
+    if (trace < 0) {
+        trace = getenv("CDJ_DSP_WINDOW_TRACE") != NULL;
+    }
+    if (!trace || !((wo >= 0x7b00 && wo < 0x7d40) || (wo >= 0x8100 && wo < 0x8140)) ||
+        wo == 0x7bc0 || wo == 0x7bc4 || wo == 0x7bd4) {
+        return;
+    }
+    fprintf(stderr, "cdj2000-win: +0x%04x size %u = 0x%08x t=%.4f pc=%08x pr=%08x\n", wo, size, (uint32_t)val,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, env ? env->pc : 0, env ? env->pr : 0);
+}
+
 static void hpi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     CdjC6727 *s = opaque;
@@ -344,6 +371,7 @@ static void hpi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     addr = hpi_page(s) + (off - WIN_OFF);
     s->win_writes++;
+    window_write_trace(off - WIN_OFF, val, size);
     if (size < 4) {
         shift = (addr & 3) * 8;
         word = cdj_dsp_host_read_word(&s->host, addr);
