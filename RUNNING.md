@@ -1475,6 +1475,29 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
   packets). In 25 s it matches the other deck's tempo (rate = its actual BPM over the follower's own) and locks the beat phase to about 10 ms. Scripts:
   `runs/exp/sync_probe4.py OUT PORT_B SELECTOR [SECONDS] [ADDR=VALUE ...]` (e.g. `0x04C0849C=1`), `runs/exp/sync_follow.py OUT PORT_A PORT_B PLAYER_A` (changes deck A, prints B's rate and
   the beat-phase offset from `OUT/hub/link.pcap`). A selector equal to the follower's own number gives a rate of 0.
+- **Peer power cycle (`tools/cdj_main/peer_power.py`).** `scripts/two-decks.sh` and `cosim_scenario` leave `boot_vm.pid` and
+  `argv.json` in each deck's output directory. `python -m tools.cdj_main.peer_power off OUT/b` sends SIGKILL to that deck's
+  whole process group: MAIN, the GUI simulator and the launcher stop on the spot, so no goodbye is sent, the guest closes no TCP
+  connection (no FIN, no RST) and a request the other deck half sent to its NFS / dbserver is never answered. `on` starts the
+  same deck again (same card image, `--link-mac`, ports, flags; cold boot) in `OUT/b-on1` and waits until it has announced
+  itself on the hub, printing the player number it had and the one it takes; `cycle --gap S` does both. A `--sync` hub lets
+  the deck that stays run on while the other is away, and gives the one that boots again an offset so that its clock starts at
+  0 in the others' time (events `rejoin` in `events.jsonl`). The hub's end-of-life behaviour changes only after a deck has
+  left mid-run: the deck that stays is then granted 200 ms past its own time instead of "never held again", because a grant
+  cannot be taken back and a deck that boots again must be able to hold it. Not modelled: the PHY link going down on the
+  other deck's side (the hub keeps every link up), and the real boot time.
+- **Deck watchdog (`tools/cdj_main/deck_watchdog.py`).** `python -m tools.cdj_main.deck_watchdog --out OUT/a --port 7200
+  --hub OUT/hub --mac 02:00:00:00:00:02 --probe-key 19.4` watches one deck for `--window` seconds (20) and says `running`,
+  `gui_blocked` (MAIN still sends link frames / feeds the DSP, but the frame is static and the key probe changes nothing;
+  `where` tells whether MAIN's GUI records stopped or the board stopped drawing), `main_stopped` (the machine runs, MAIN sends
+  nothing), `machine_stopped` (QEMU paused or silent, or nothing moves; `waiting_on_hub` when the deck only waits for the
+  other deck's promise) or `dead`. Signals: the census lines and the DSP event counter in `qemu.err`, the GUI frame file
+  (`runs/tmp-PORT/vm-frame-PORT.ppm`), this deck's frames in `hub/link.pcap`, the HMP monitor (PORT+1) and MAIN's pc over the gdb
+  stub (a few samples, each halts the guest for a moment and detaches). One summary line on stdout (or the JSON object with
+  `--json`), always `OUT/watchdog.json`, exit status 0 / 1 / 2 / 3 / 4 in the order above. A paused deck shows a static
+  screen, so a static frame alone is only called blocked when the GUI records have also stopped or a key probe fails.
+  `scripts/peer-power.sh OUT PORT_A PORT_B` runs the whole scenario: A plays, B loads A's track over LINK and plays, B is
+  cut and powered on, A is watched before, during and after.
 - `--replay CAPTURE.pcap` plays a real deck's traffic into the segment instead
   of a second emulated deck (`--replay-renumber 1:2` when the capture's player
   number collides with the emulated one). A recording cannot serve media, so
