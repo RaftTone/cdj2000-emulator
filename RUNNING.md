@@ -1525,6 +1525,30 @@ python -m tools.cdj_main.nxs_vm runs/nxs-b --seconds 600 --lightweight \
   or dgram netdev) needs the EtherC to pad its short frames: its ARP
   replies are 42 bytes.
 
+### Real CDJ-2000 decks and ShowKontrol
+
+A real CDJ-2000 on 4.34 (and 4.33 with the CDJ-2000 mod; a stock 4.33 deck has
+not been tried) unicasts its status (UDP 50002) only to the peers it
+took from keep-alives, and it does not take ShowKontrol (R27 announces itself
+as device 177 or 190): the decks' keep-alive peer count (byte 0x30) stays at
+the number of players, and ShowKontrol says no status packets arrive. A
+keep-alive with a low device number from the same machine is taken, and the
+status then reaches ShowKontrol too (players OK, track, BPM; 26.10.2026):
+
+```sh
+python -m tools.cdj_main.link_keepalive                 # the one 169.254.x.x interface, device 5
+python -m tools.cdj_main.link_keepalive --iface en24 --device 6
+python -m tools.cdj_main.link_keepalive --ip 169.254.250.8 --mac 00:e0:4c:27:26:98   # where there is no ifconfig
+```
+
+Leave it running next to ShowKontrol; it prints each device it hears with the
+count that device announces (3 with two players means this one is taken).
+Ctrl-C or `kill` stops it. A deck forgets a sender whose keep-alives stop
+arriving (a Wi-Fi bridge that dropped every other one made a deck stop sending
+status for 16 s and then drop its loaded track), so keep this on a wired link. With status flowing, ShowKontrol still opened
+no TCP connection to the decks, so it does not ask a CDJ-2000 for metadata or
+waveforms.
+
 ## USB-B: a computer on the rear socket (CDJ-2000)
 
 The type-B socket's controller is a Renesas M66291GP. The register window, the
