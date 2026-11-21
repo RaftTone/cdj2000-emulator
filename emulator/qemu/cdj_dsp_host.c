@@ -54,6 +54,13 @@
  * MAIN read wandered with the DSP's load.
  * Without -icount the virtual clock is the host's and the core lags
  * whenever the host cannot keep up.
+ *
+ * CDJ_<chip>_LAG_US=n is the other bound, for stress mode (cdj_stress.h): the
+ * core runs at least n microseconds behind the virtual clock, so every answer
+ * MAIN waits for in the shared RAM comes that much later, as from a DSP that
+ * is busy. The handshakes on the HPI command pins are not delayed: MAIN runs
+ * the core itself for those (host_react). With a slack the slack is raised to
+ * at least n plus a chunk, or MAIN would wait for a core that waits for it.
  */
 
 #define CHUNK_NS        CDJ_DSP_CHUNK_NS
@@ -128,7 +135,7 @@ static void *host_thread(void *opaque)
     cdj_thread_prefer_fast_core();
     while (qatomic_read(&h->running)) {
         int64_t virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        int64_t early = h->dsp_ns + CHUNK_NS - virt - AHEAD_NS;
+        int64_t early = h->dsp_ns + CHUNK_NS - (virt - h->lag_ns) - AHEAD_NS;
 
         if (qatomic_read(&h->host_waiting)) {
             g_usleep(0);
@@ -486,7 +493,8 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
     const char *on = getenv(on_var);
     const char *mhz = getenv(mhz_var);
     g_autofree char *slack_var = g_strdup_printf("CDJ_%s_SLACK_US", env_prefix);
-    const char *slack;
+    g_autofree char *lag_var = g_strdup_printf("CDJ_%s_LAG_US", env_prefix);
+    const char *slack, *lag = getenv(lag_var);
 
     h->name = name;
     h->enabled = !(on && !strcmp(on, "0"));
@@ -515,6 +523,16 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
         warn_report("%s: %s needs -icount (boot_vm --cosim); without it the "
                     "core is not held to the virtual clock", name, slack_var);
         h->slack_ns = 0;
+    }
+    h->lag_ns = lag ? strtoull(lag, NULL, 0) * 1000 : 0;
+    if (h->lag_ns && h->slack_ns && h->slack_ns < h->lag_ns + CHUNK_NS) {
+        warn_report("%s: %s raised to %s + %d us", name, slack_var, lag_var,
+                    CHUNK_NS / 1000);
+        h->slack_ns = h->lag_ns + CHUNK_NS;
+    }
+    if (h->lag_ns) {
+        info_report("%s: core kept at least %" PRId64 " us behind the virtual "
+                    "clock (%s)", name, h->lag_ns / 1000, lag_var);
     }
     /* The chip's ROM boot loader raises HINT at reset to tell the host it
      * is ready; MAIN waits for that before it loads anything. */
