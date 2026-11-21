@@ -1,0 +1,39 @@
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -500,3 +500,20 @@
+         qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+     }
+ }
++
++void icount_advance(int64_t ns)
++{
++    assert(icount_enabled());
++
++    if (ns <= 0) {
++        return;
++    }
++    /* The same step as the warp of "-icount sleep=off" above. */
++    seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                       &timers_state.vm_clock_lock);
++    qatomic_set(&timers_state.qemu_icount_bias,
++                timers_state.qemu_icount_bias + ns);
++    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                         &timers_state.vm_clock_lock);
++    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++}
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -73,4 +73,13 @@
+ void icount_account_warp_timer(void);
+ void icount_notify_exit(void);
+ 
++/**
++ * icount_advance: move QEMU_CLOCK_VIRTUAL @ns ahead while no instruction runs
++ * @ns: nanoseconds, ignored unless positive
++ *
++ * To the guest this is a stall of its vCPU: timers that fall due meanwhile
++ * fire once it is over. Caller must hold the BQL, as for the idle warp.
++ */
++void icount_advance(int64_t ns);
++
+ #endif /* EXEC_ICOUNT_H */

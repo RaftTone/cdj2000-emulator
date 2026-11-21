@@ -14,6 +14,7 @@ licence of each.
 | `qemu-sh-tmu-catch-up.patch` | QEMU 11.x, after the TMU reset patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-main-loop-macos-hires.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-usb-hub-high-speed.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-advance.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -209,6 +210,18 @@ ported either. A `rts` predictor (guess the PR the TB was translated with) was
 tried and dropped: MAIN's hot `strlen` (`0x04388e48`) and `strncmp`
 (`0x04388500`) are first translated under boot-time callers and mispredicted
 342 M times.
+
+---
+
+## `qemu-icount-advance.patch`: a vCPU stall in guest time
+
+Exports `icount_advance(ns)`: under `-icount` it raises the clock's bias by
+`ns` while no instruction runs, the same step `icount_start_warp_timer()`
+takes for an idle vCPU under `sleep=off`, so `QEMU_CLOCK_VIRTUAL` stays
+monotonic and the timers that fall due meanwhile fire, in order, right after.
+The board's stress mode (`CDJ_MAIN_STALL`, RUNNING.md "Stress mode") calls it
+from a virtual-clock timer to take the CPU away from MAIN for a while, as a
+busy bus does on the deck. Nothing calls it unless that is set.
 
 ---
 
