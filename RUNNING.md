@@ -1487,7 +1487,7 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
   cannot be taken back and a deck that boots again must be able to hold it. Not modelled: the PHY link going down on the
   other deck's side (the hub keeps every link up), and the real boot time.
 - **Deck watchdog (`tools/cdj_main/deck_watchdog.py`).** `python -m tools.cdj_main.deck_watchdog --out OUT/a --port 7200
-  --hub OUT/hub --mac 02:00:00:00:00:02 --probe-key 19.4` watches one deck for `--window` seconds (20) and says `running`,
+  --hub OUT/hub --mac 02:00:00:00:00:02 --probe-key 19.4` (add `--tick-word 0x04FC45EC`, the 4.33 RTOS tick as the mod session's tools read it, to read it with each pc sample) watches one deck for `--window` seconds (20) and says `running`,
   `gui_blocked` (MAIN still sends link frames / feeds the DSP, but the frame is static and the key probe changes nothing;
   `where` tells whether MAIN's GUI records stopped or the board stopped drawing), `main_stopped` (the machine runs, MAIN sends
   nothing), `machine_stopped` (QEMU paused or silent, or nothing moves; `waiting_on_hub` when the deck only waits for the
