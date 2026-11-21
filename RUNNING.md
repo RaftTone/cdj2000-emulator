@@ -1191,6 +1191,8 @@ The board itself takes a long list of its own, all read with `getenv` in
 `emulator/qemu/`: `CDJ_INPUT_PORT`, `CDJ_PANEL_KEYS`, `CDJ_SD_INSERT`,
 `CDJ_SD_READ_BPS`, `CDJ_USB_READ_BPS` and `CDJ_READ_LOG` (the media's read
 rate in guest time and a log of the reads; "Media read speed" below),
+`CDJ_STRESS`, `CDJ_STRESS_SEED` and the knobs it presets (media latency and
+stalls, MAIN stalls, DSP lag; "Stress mode" below),
 `CDJ_DSP_ABSENT`, `CDJ_USB_ABSENT`, `CDJ_ATAPI_ABSENT`, `CDJ_BUS_TRACE`,
 `CDJ_USBH_TRACE` (the USB host module: registers, packets, DMA),
 `CDJ_PANEL_SCIF_TRACE`, `CDJ_DMAC_TRACE`, `CDJ_WATCH` (writes to a word, with
@@ -1414,6 +1416,66 @@ The card's mount moves the scenario's later steps by 4 s (library at 16 s
 instead of 12 s); the stick is mounted during boot, before the GUI asks, so
 there the steps move by about 1 s. With no rate set, the stock scenario's step
 times are the same as before the change (12, 16, 19, 21, 25, 25, 27, 39 s).
+
+### Stress mode (`CDJ_STRESS`)
+
+The emulator is kinder than a deck: its media answer a read command at once,
+MAIN under `-icount` takes the same nanoseconds for every instruction with
+nothing else on its bus, and the DSP keeps whatever pace the host gives it. A
+race the firmware loses on a deck now and then is never lost here. Stress mode
+puts that unkindness back, reproducibly. Everything is off by default, and off
+costs nothing: no timer, no draw, the old timing exactly.
+
+```
+CDJ_STRESS=heavy CDJ_STRESS_SEED=7 python -m tools.cdj_main.boot_vm --cosim ...
+python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRESS_SEED=3
+```
+
+| variable | does | light | heavy |
+|---|---|---|---|
+| `CDJ_STRESS` | `off` (or unset), `light` or `heavy`: sets each knob below that is not set to the level's preset. A knob that is set wins, `0` included, so `CDJ_STRESS=heavy CDJ_MAIN_STALL=0:0` is heavy without MAIN stalls | | |
+| `CDJ_STRESS_SEED` | decimal seed of every draw, default 1. Each user draws from its own stream (`sd`, `usb`, `main`), so more reads on the stick do not move the card's draws or MAIN's stalls | | |
+| `CDJ_SD_LATENCY_US`, `CDJ_USB_LATENCY_US` | each read command (CMD17/CMD18, READ(10)) waits a further 0..N us, uniform, before its first data reaches the driver; on top of `CDJ_*_READ_BPS` | 1000 | 3000 |
+| `CDJ_SD_STALL`, `CDJ_USB_STALL` | `EVERY:MS`: one read command in EVERY, on average, waits a further 1..MS ms: the pause of a worn card or a stick's garbage collection. Each stall prints a line: `cdj2000-usb: stress: read READ(10) block B xN stalled MS ms t=T` | 200:20 | 50:150 |
+| `CDJ_MAIN_STALL` | `EVERY_US:MAX_US`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
+| `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 1 ms is raised to that | 2000 | 25000 |
+| `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
+| `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
+
+No preset sets a media read rate: none has been measured on a deck
+(see "Media read speed"), so set `CDJ_SD_READ_BPS` / `CDJ_USB_READ_BPS`
+yourself for a slow medium. A value that does not parse stops the board, as
+for the rates: a stress run that quietly ran without stress reads like a
+clean one.
+
+What the board prints: one line with the level, the seed and every knob in
+effect, presets marked (`cdj2000-stress: heavy, seed 7: CDJ_SD_LATENCY_US=3000
+(preset) ... CDJ_C6727_SLACK_US=30000 ...`, the slack here set by hand), a line per medium with what its
+reads get, a line for MAIN's stalls and every 10 s of guest time a summary
+(`cdj2000-stress: main t=T: N stalls, S s of T stalled`), the DSP lag in the core's own line, and the stall count at the end
+of each `CDJ_READ_LOG` burst.
+
+How the MAIN stall works, and why this one. Under `-icount` the virtual clock
+is the instruction count times 2^shift plus a bias; QEMU raises the bias
+itself when an idle vCPU under `sleep=off` skips to its next timer. A stall
+raises it the same way while the vCPU is between two slices
+(`patches/qemu-icount-advance.patch` exports that step as
+`icount_advance()`), so guest time stays monotonic and every timer still
+fires in order, the ones that fell due in the stall right after it. To the
+firmware the CPU was away: the RTOS tick, the DSP, the media and the GUI link
+went on, their interrupts are pending, every task is late. That is what a
+deck's cache misses, SDRAM waits and DMA on the bus do to it. Delaying the
+tick interrupt alone was the other candidate; it leaves every task's CPU
+budget as it was. Changing `-icount` shift on the fly would slow MAIN
+smoothly, but only in factors of two, and needs the same kind of patch.
+
+Reproducibility. With the same seed and binaries the injection is the same
+for the same guest behaviour: MAIN's stalls land at the same guest times, and
+the n-th read command of a medium gets the same latency and stall. The run as
+a whole is not bit-exact: the GUI simulator and the DSP thread keep their own
+pace against the host, as they do without stress. So a failure found with a
+seed is worth re-running with the same seed a few times, and then with
+neighbouring seeds.
 
 ### Two CDJ-2000 decks on one Pro DJ Link
 

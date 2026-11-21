@@ -768,16 +768,20 @@ static void cdj_usbh_packet_finish(CdjUsbhState *s, CdjUsbhPipe *p);
 /*
  * A transaction is over on the device's side.  With CDJ_USB_READ_BPS a bulk
  * IN packet's data reaches the pipe's buffer only size / rate of guest time
- * later; the CSW is moved at the same rate, as it is on the wire.  Without a
- * rate this is cdj_usbh_packet_finish() at once, exactly as before.
+ * later; the CSW is moved at the same rate, as it is on the wire.  Stress
+ * mode holds the first data packet of a READ(10) for the latency and stall
+ * drawn at its CBW as well.  Without either this is cdj_usbh_packet_finish()
+ * at once, exactly as before.
  */
 static void cdj_usbh_packet_done(CdjUsbhState *s, CdjUsbhPipe *p)
 {
     USBPacket *pkt = &p->packet;
 
-    if (s->rate.bps && pkt->pid == USB_TOKEN_IN && !pipe_is_dcp(p)
-        && pkt->status == USB_RET_SUCCESS && pkt->actual_length) {
-        int64_t hold = cdj_media_rate_ns(&s->rate, pkt->actual_length);
+    if ((s->rate.bps || s->rate.stress) && pkt->pid == USB_TOKEN_IN
+        && !pipe_is_dcp(p) && pkt->status == USB_RET_SUCCESS
+        && pkt->actual_length) {
+        int64_t hold = cdj_media_rate_ns(&s->rate, pkt->actual_length)
+                       + (s->rate.stress ? cdj_media_stress_ns(&s->rate) : 0);
 
         if (hold > 0) {
             p->held = true;
@@ -953,7 +957,8 @@ static void cdj_usbh_run_pipe(CdjUsbhState *s, CdjUsbhPipe *p)
         len = MIN(p->tx->len - p->tx_pos, pipe_maxp(s, p));
         len = MIN(len, PKT_BUF_SIZE);
         memcpy(p->pkt_buf, p->tx->data + p->tx_pos, len);
-        if (s->rate.log && len == 31 && !memcmp(p->pkt_buf, "USBC", 4)
+        if ((s->rate.log || s->rate.stress) && len == 31
+            && !memcmp(p->pkt_buf, "USBC", 4)
             && p->pkt_buf[15] == 0x28) {
             const uint8_t *cb = p->pkt_buf + 15;
 
