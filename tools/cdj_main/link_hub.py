@@ -548,6 +548,10 @@ class Replay:
 SYNC_HEADER = 20
 SYNC_TIME, SYNC_HELLO, SYNC_FRAME = 1, 4, 5
 NEVER = 1 << 62
+# After a deck has gone away mid-run the deck that stays is granted this much guest time past its own, not
+# NEVER: a grant cannot be taken back, and a deck that powers on again (a peer power cycle) has to be able to
+# hold it again.  200 ms is far more than the segment's latency, so the deck that stays is not slowed.
+GHOST_NS = 200_000_000
 
 
 class SyncHub(Hub):
@@ -559,6 +563,10 @@ class SyncHub(Hub):
     segment latency past a frame that could still reach it. Replayed frames
     are stamped on the same guest timeline: --replay-delay guest seconds after
     guest time 0, the capture's spacing after that.
+
+    A deck that connects after the start (a peer that was switched off and is powered on again) boots from its
+    own guest time 0; its `offset` is the hub time it joined at, so its clock reads hub time minus offset and it
+    is neither held at 0 by the others nor ahead of them.
     """
 
     def __init__(self, out: Path, listen: str, decks: int, replay: "Replay | None",
@@ -571,6 +579,12 @@ class SyncHub(Hub):
         self.replay_lap = 0
         self.replay_sent = 0
         self.started = False
+        self.departed = False
+
+    def drop(self, conn: socket.socket) -> None:
+        if self.started and self.clients.get(conn, {}).get("joined"):
+            self.departed = True
+        super().drop(conn)
 
     def accept(self) -> None:
         super().accept()
@@ -587,7 +601,8 @@ class SyncHub(Hub):
                         + payload)
 
     def send_frame(self, conn: socket.socket, t: int, frame: bytes) -> None:
-        self.send_msg(conn, SYNC_FRAME, t, frame.ljust(60, b"\0"))
+        offset = self.clients.get(conn, {}).get("offset", 0)
+        self.send_msg(conn, SYNC_FRAME, max(0, t - offset), frame.ljust(60, b"\0"))
 
     def read(self, conn: socket.socket) -> None:
         client = self.clients[conn]
@@ -618,20 +633,30 @@ class SyncHub(Hub):
                 return
 
     def message(self, conn, client, kind: int, t: int, payload: bytes) -> None:
+        if kind == SYNC_HELLO and self.started and not client.get("joined"):
+            # no frame of the others can be stamped earlier than their promise, so this is the earliest this
+            # deck's time 0 can be
+            client["offset"] = max((c["promise"] for o, c in self.clients.items()
+                                    if o is not conn and c.get("joined")), default=0)
+            self.event("rejoin", deck=client["id"], offset_s=round(client["offset"] / 1e9, 3))
+        offset = client.get("offset", 0)
+        t += offset
         client["t"] = max(client["t"], t)
         if kind == SYNC_HELLO:
             client["joined"] = True
             self.event("hello", deck=client["id"],
                        joined=sum(1 for c in self.clients.values() if c.get("joined")))
         elif kind == SYNC_TIME and len(payload) == 8:
-            client["promise"] = max(client["promise"], struct.unpack("<Q", payload)[0])
+            client["promise"] = max(client["promise"], struct.unpack("<Q", payload)[0] + offset)
         elif kind == SYNC_FRAME:
             # A deck's own stream is in time order: nothing of its is earlier.
             client["promise"] = max(client["promise"], t)
             client["rx"] += 1
             self.record(payload, f"deck{client['id']}", guest_ns=t)
             for other in list(self.clients):
-                if other is not conn:
+                # a deck that has connected but not said hello has no offset yet: it gets nothing stamped in
+                # the others' time
+                if other is not conn and (not self.started or self.clients[other].get("joined")):
                     self.send_frame(other, t, payload)
             reply = self.proxy_arp(payload)
             if reply is not None:
@@ -662,7 +687,8 @@ class SyncHub(Hub):
             self.replay_sent += 1
             self.record(frame, "replay", guest_ns=due)
             for conn in list(self.clients):
-                self.send_frame(conn, due, frame)
+                if self.clients[conn].get("joined"):
+                    self.send_frame(conn, due, frame)
 
     def replay_due(self) -> int | None:
         if self.replay is None or self.replay_index >= len(self.replay.frames):
@@ -683,6 +709,8 @@ class SyncHub(Hub):
         for other, client in self.clients.items():
             if other is not conn and client.get("joined"):
                 grant = min(grant, client["promise"])
+        if grant == NEVER and self.departed:
+            grant = self.clients[conn]["t"] + GHOST_NS
         due = self.replay_due()
         if due is not None:
             grant = min(grant, due)
@@ -693,10 +721,13 @@ class SyncHub(Hub):
             client = self.clients.get(conn)
             if client is None:
                 continue
+            if self.started and not client.get("joined"):
+                continue            # not yet told its offset: no grant in the others' time
             grant = self.grant(conn)
             if grant > client["granted"]:
                 client["granted"] = grant
-                self.send_msg(conn, SYNC_TIME, grant, struct.pack("<Q", grant))
+                sent = max(0, grant - client.get("offset", 0))
+                self.send_msg(conn, SYNC_TIME, sent, struct.pack("<Q", sent))
 
     def summary(self) -> dict:
         summary = super().summary()
