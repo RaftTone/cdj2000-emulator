@@ -1596,6 +1596,51 @@ timing. Tests: `tests/test_usb_m66291.py` (the chip alone),
 `tests/test_usbb_firmware.py` (the real MAIN, skipped without firmware and a
 built emulator).
 
+### A DJ program's side: `hid_host` (descriptor, handshake, reports, bridge)
+
+`tools/cdj_main/hid_host.py` is a host that does what rekordbox, Traktor, Serato or
+djay do once the deck is in CONTROL MODE, on top of `usbb_host` (same
+`CDJ_USBB_HOST` port):
+
+```sh
+python -m tools.cdj_main.hid_host --port 5990 --seconds 120 --jsonl runs/hid.jsonl
+# with the deck's panel channel, press keys and watch the reports change:
+CDJ_INPUT_PORT=5984 ...   # on the emulator side, as above
+python -m tools.cdj_main.hid_host --port 5990 --panel-port 5984 \
+  --press link@100 --press 17.0@110 --press 16.1@140:300 --seconds 170
+```
+
+* It prints the VID/PID, the endpoints, the HID report descriptor (hex and decoded:
+  report sizes and usages).
+* Stock identity (08E4:014A): no handshake; the 20-byte input report is read as it
+  comes and every change is printed byte by byte with the bits set (`+`) and
+  cleared (`-`). The USB-MIDI endpoint's SysEx replies are printed too.
+* NXS2 identity (2B73:0005, the mod's builds): the handshake runs by itself (deck
+  0x11, host 0x12, deck 0x13 with its HashA checked against the public recipe,
+  host 0x14, deck 0x15) and an all-zero report goes out every 0.4 s from the 0x12
+  on. `--handshake off|on` overrides the choice by identity.
+* Output reports: `--out HEX` once (after the ack when there is a handshake);
+  `--play FILE --rate 125` sends a file of back-to-back 64-byte records (`--record N`
+  for another size) at a steady rate, after the ack. The file is read as data.
+* `--jsonl FILE` logs every report with its time; `--json` prints a summary.
+* `--bridge uhid` (Linux only, needs /dev/uhid): the deck becomes a HID device of
+  that computer with its own descriptor and VID/PID; its input reports are passed
+  on, and what the computer writes goes to the deck's OUT endpoint.
+
+What works where: everything but `--bridge` is plain sockets (Linux, macOS,
+Windows). A virtual HID device needs a kernel driver, which only Linux has built
+in (`/dev/uhid`); on macOS a DriverKit extension or an Apple-granted entitlement is
+needed, on Windows a Virtual HID Framework driver (or USB/IP, as in P2GR's
+`usbip_server.py` in cdj-nxs2-qemu). Neither is done here, and the bridge was not
+run against a kernel (the framing and the event numbers are checked against
+linux/uhid.h and the host tests).
+
+Credit: the handshake host and the UHID bridge follow P2GR's HID mode in Stijn
+Jacobs' CDJ-2000NXS2 emulator (cdj-nxs2-qemu PR #15, with two fixes by RaftTone:
+the descriptor request with bmRequestType 0x81, handshake reports named by byte 6);
+the frame layout and the hash recipe are Nikolaus Einhauser's (swiftb0y,
+CDJHidProtocol). Tests: `tests/test_hid_host.py` (stand-in decks, no QEMU).
+
 ## One QEMU at a time
 
 Run QEMU serially. Several TCG instances distort the timing races this firmware
