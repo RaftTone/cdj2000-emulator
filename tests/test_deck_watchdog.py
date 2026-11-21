@@ -48,6 +48,12 @@ def test_main_stopped_when_the_machine_runs_but_nothing_leaves_MAIN():
     assert "0x42000" in " ".join(v["why"])
 
 
+def test_a_flat_rtos_tick_with_nothing_leaving_MAIN_is_a_stopped_MAIN_even_if_the_pc_moves():
+    v = verdict(records1=100, dsp1=1000, link_frames=0, ticks=[5, 5, 5, 5])
+    assert v["verdict"] == "main_stopped" and "tick" in " ".join(v["why"])
+    assert verdict(ticks=[5, 6, 7, 8])["verdict"] == "running"
+
+
 def test_machine_stopped_when_everything_stands_still_and_names_a_hub_wait():
     v = verdict(main_t1=10.0, gui_t1=10.0, records1=100, dsp1=1000, link_frames=0, frame_changes=0,
                 pcs=[7, 7, 7], hub_wait=True)

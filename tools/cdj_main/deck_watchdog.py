@@ -107,6 +107,8 @@ def verdict(m: dict) -> dict:
     link = bool(m.get("link_frames"))
     pcs = m.get("pcs") or []
     pc_still = len(pcs) >= 3 and len(set(pcs)) == 1
+    ticks = m.get("ticks") or []
+    tick_flat = len(ticks) >= 3 and len(set(ticks)) == 1       # the RTOS tick does not count: interrupts are off
     main_output = link or dsp or records
     out = {"waiting_on_hub": bool(m.get("hub_wait"))}
     if not m.get("alive"):
@@ -119,16 +121,19 @@ def verdict(m: dict) -> dict:
     elif m.get("monitor") is None:
         name = "machine_stopped"
         why.append("QEMU's monitor does not answer: its main loop is stuck")
-    elif not main_runs and not moved(m.get("gui_t0"), m.get("gui_t1")) and not main_output and (not pcs or pc_still):
+    elif not main_runs and not moved(m.get("gui_t0"), m.get("gui_t1")) and not main_output \
+            and (not pcs or pc_still):
         name = "machine_stopped"
         why.append("guest time, link frames, DSP events and GUI records all stand still")
         if m.get("hub_wait"):
             why.append("the deck waits for another deck's promise in the --sync hub: look at the other deck")
-    elif not main_output and (pc_still or not pcs):
+    elif not main_output and (pc_still or tick_flat or not pcs):
         name = "main_stopped"
         why.append("guest time runs but MAIN sends no link frame, no DSP traffic and no GUI record")
         if pc_still:
             why.append(f"MAIN's pc is {pcs[0]:#x} in all {len(pcs)} samples")
+        if tick_flat:
+            why.append(f"the RTOS tick stays {ticks[0]:#x} in all {len(ticks)} samples")
     else:
         static = m.get("frame_changes") == 0
         probe = m.get("probe")
@@ -180,15 +185,16 @@ def monitor_status(port: int, timeout: float = 4.0) -> str | None:
     return found.group(1) if found else None
 
 
-def sample_pc(port: int) -> int | None:
-    """MAIN's pc, the guest halted for the length of one `g` packet and then detached."""
+def sample_pc(port: int, tick_word: int | None = None) -> tuple[int | None, int | None]:
+    """(MAIN's pc, the word at TICK_WORD): the guest halted for one `g` and one `m` packet, then detached."""
     from tools.cdj_main.gdbprobe import Rsp
     try:
         with Rsp(port + 3, timeout=3.0) as stub:      # connecting halts the guest; the exit detaches it
             regs = stub.regs()
-            return regs[REG_PC] if len(regs) > REG_PC else None
+            return (regs[REG_PC] if len(regs) > REG_PC else None,
+                    stub.word(tick_word) if tick_word is not None else None)
     except (OSError, socket.timeout):
-        return None
+        return None, None
 
 
 def frame_hash(path: Path) -> str | None:
@@ -221,7 +227,7 @@ def collect(args) -> dict:
     size_err = err.stat().st_size if err.exists() else 0
     first_text = tail(err)
     c0, d0 = parse_census(first_text), parse_dsp(first_text)
-    hashes, pcs = [frame_hash(frame)], []
+    hashes, pcs, ticks = [frame_hash(frame)], [], []
     start = time.time()
     steps = max(args.pc_samples, 1)
     next_pc = 0
@@ -230,9 +236,11 @@ def collect(args) -> dict:
         hashes.append(frame_hash(frame))
         if args.pc_samples and time.time() - start >= next_pc * args.window / steps:
             next_pc += 1
-            pc = sample_pc(port)
+            pc, tick = sample_pc(port, args.tick_word)
             if pc is not None:
                 pcs.append(pc)
+            if tick is not None:
+                ticks.append(tick)
     text = tail(err)
     c1, d1 = parse_census(text), parse_dsp(text)
     try:
@@ -253,7 +261,7 @@ def collect(args) -> dict:
          "main_t0": c0 and c0["main_t"], "main_t1": c1 and c1["main_t"],
          "gui_t0": c0 and c0["gui_t"], "gui_t1": c1 and c1["gui_t"],
          "records0": c0 and c0["records"], "records1": c1 and c1["records"], "dsp0": d0, "dsp1": d1,
-         "link_frames": link, "pcs": pcs, "hub_wait": bool(waits), "window_s": round(time.time() - start, 1),
+         "link_frames": link, "pcs": pcs, "ticks": ticks, "hub_wait": bool(waits), "window_s": round(time.time() - start, 1),
          "frame_changes": (sum(a != b for a, b in zip(known, known[1:])) if len(known) > 1 else None),
          "probe": None}
     if args.probe_key and m["monitor"] == "running":
@@ -278,6 +286,9 @@ def main(argv=None) -> int:
     p.add_argument("--frame", type=Path, help="the GUI frame file (default runs/tmp-PORT/vm-frame-PORT.ppm)")
     p.add_argument("--window", type=float, default=20, help="wall seconds to watch (default 20)")
     p.add_argument("--pc-samples", type=int, default=5, help="MAIN pc samples over gdb (0 = none)")
+    p.add_argument("--tick-word", type=lambda x: int(x, 0), metavar="ADDR",
+                   help="the RTOS tick counter's address, read with each pc sample (4.33 and the mod: 0x04FC45EC); "
+                        "a tick that stands still while the machine runs means MAIN has stopped")
     p.add_argument("--probe-key", metavar="KEY", help="press this panel key once the window is over and watch the "
                    "frame (a harmless toggle such as 19.4, TIME / AUTO CUE; pressed again to put it back)")
     p.add_argument("--probe-wait", type=float, default=8, help="wall seconds the frame gets to react")
