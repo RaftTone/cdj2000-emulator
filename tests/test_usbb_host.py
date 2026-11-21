@@ -47,6 +47,14 @@ class FakeDeck(threading.Thread):
         self.naks_left = 2          # NAK the first data stage IN, like a deck
         self.reports = 0
 
+    def in_report(self):
+        """The next HID IN report, or None to NAK (tests override this)."""
+        self.reports += 1
+        return bytes([self.reports]) * 20
+
+    def out_report(self, data):
+        """A HID OUT report arrived on EP4 (tests override this)."""
+
     def reply(self, to, op, seq, result, payload=b""):
         self.sock.sendto(struct.pack("<BBBBH", op | 0x80, seq, result, 0,
                                      len(payload)) + payload, to)
@@ -108,11 +116,14 @@ class FakeDeck(threading.Thread):
             elif op == u.OP_OUT and ep == 0:
                 self.reply(to, op, seq, u.ACK)
             elif op == u.OP_IN and ep == 5:
-                if self.configured:
-                    self.reports += 1
-                    self.reply(to, op, seq, u.ACK, bytes([self.reports]) * 20)
-                else:
+                data = self.in_report() if self.configured else None
+                if data is None:
                     self.reply(to, op, seq, u.NAK)
+                else:
+                    self.reply(to, op, seq, u.ACK, data)
+            elif op == u.OP_OUT and ep == 4:
+                self.out_report(body[:length])
+                self.reply(to, op, seq, u.ACK)
             else:
                 self.reply(to, op, seq, u.BADREQ)
 

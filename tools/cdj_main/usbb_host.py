@@ -247,6 +247,7 @@ class Report:
     config_value: int = 0
     interfaces: list = field(default_factory=list)   # (num, class, endpoints[])
     hid_report_len: dict = field(default_factory=dict)
+    hid_report: dict = field(default_factory=dict)   # interface -> descriptor bytes
     reports: list = field(default_factory=list)      # (endpoint, bytes)
     notes: list = field(default_factory=list)
     configured: bool = False
@@ -365,6 +366,7 @@ def enumerate_deck(bus: Bus, say=print, attach_timeout: float = 120.0,
         try:
             report = host.control(0x81, 6, 0x22 << 8, num, want or 512)
             rep.hid_report_len[num] = len(report)
+            rep.hid_report[num] = report
             say(f"HID report descriptor (interface {num}): {len(report)} bytes")
         except UsbError as error:
             rep.notes.append(f"HID report descriptor: {error}")
