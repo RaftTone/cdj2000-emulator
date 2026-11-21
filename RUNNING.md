@@ -207,6 +207,37 @@ published frame; the defaults 19 %, 2.8 million; fill 200 / read 100 / write 30,
 (DMA taking the bus, the display's in the first place) or a cache that does not hold on the deck.  Set the
 three numbers from a measurement on the deck, not from this table.
 
+## What the glass shows while the GUI draws (scan-out)
+
+The GUI board has no display controller: the PPI's DMA reads one frame buffer out of SDRAM, row after row, and
+the panel shows the rows in the order they arrive.  On a deck that takes the whole frame period, about 65 us a row
+at 60 Hz, so a firmware that writes into the buffer being scanned puts a frame on the glass that is half old and
+half new.  The simulator's paced time bases send the rows of a frame back to back instead, at the end of the
+period and just before the frame interrupt; every frame it publishes is the buffer at one instant, and that half
+drawn frame never appears in a capture, however dense.
+
+    python -m tools.cdj_main.cosim_scenario ... --gui-env BFIN_PPI_SCANOUT=1 --dense-fps 60
+
+`BFIN_PPI_SCANOUT=1` (patch 19) sends each row at its own time in the frame (the period of `BFIN_PPI_FPS` over
+the channel's Y_COUNT rows: 255 on this panel, 260 on the other revision), so the published frame is what the
+panel scanned.  At the end of every frame it also reads the rows back from where they came from and logs a line
+in the GUI log when the core wrote any of them after its scan:
+
+    ppi scanout: frame 4711 torn, 37 rows (101..137) written after their scan, start 0x50db38, t81.204; 3 of 4711 frames torn
+
+(every one of the first hundred, then one in a hundred).  A torn frame is the proof that the deck showed
+something no instant of the buffer holds; none in a run means the firmware only draws into buffers the panel is
+not scanning, and a glitch on the deck then has another cause.  It works on the wall clock and the virtual
+base; `BFIN_PPI_DMA_DELAY` still wins when set.  The cost is an event per row, about 15,000 a second of guest
+time, and one read of the frame per frame.  On the wall clock a row every 65 us is below the third of a
+millisecond the run loop sleeps for, so the simulator spins instead of parking and keeps a host core busy (the
+GUI board alone, 60 s: parked 26 s of 56 without it, 0 s of 49 with it); `cosim_scenario`'s virtual base jumps
+from event to event and does not pay that.
+
+Two other differences matter for a glitch that the deck shows and the emulator does not: the GUI core is faster
+here (see "A slower GUI core" above; `BFIN_MEM_STALL=1` belongs with this), and `--dense-fps` below the
+published rate (about 55 a second) drops frames, so a glitch one frame long is kept only with 60.
+
 ## A key held from the first second
 
 `boot_vm --hold-key KEY[:SECONDS]` (also `cosim_scenario`) holds a panel key from guest time zero for SECONDS
@@ -1271,7 +1302,7 @@ with channel, SAR, DAR, TCR, CHCR and role), `CDJ_SDHI_TRACE` (every SD
 command; walking the card image's FAT for the block addresses says which
 file a read was -- `runs/nxs-swap/trackload-39-final/fatmap.py` does that)
 and more. The simulator likewise: `BFIN_MAIN_LINK`, `BFIN_GUI_OUTPUT`,
-`BFIN_GUI_COLOR`, `BFIN_PPI_DMA_DELAY`, `BFIN_SPORT_TX_OUTPUT`,
+`BFIN_GUI_COLOR`, `BFIN_PPI_DMA_DELAY`, `BFIN_PPI_SCANOUT`, `BFIN_SPORT_TX_OUTPUT`,
 `BFIN_SPORT_RX_US` (off), `BFIN_LINK_REPEAT_ANNOUNCED` (on: a payload MAIN's
 record still announces is handed over again when the firmware arms for it),
 and the time-base knobs above: `BFIN_TIME_BASE`,
