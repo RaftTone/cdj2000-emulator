@@ -1477,6 +1477,19 @@ pace against the host, as they do without stress. So a failure found with a
 seed is worth re-running with the same seed a few times, and then with
 neighbouring seeds.
 
+First use, 22.11.2026 (stock MAIN 4.33 and GUI 4.20, two clones of the
+`aconcert` card as stick and SD card, 31 LOADs and source switches in
+300 guest seconds, `cosim_scenario` with the DSP model): with
+`CDJ_STRESS=heavy` MAIN stopped twice in three runs (seeds 1 and 2: the
+RTOS tick stands still at 93 s and at 205 s; in the second, read through
+the monitor, MAIN sat in its fatal-exception loop at `0x042a4580` with
+`SR.BL` set, EXPEVT `0x0E0`, an address error on a read in the list walk
+at `0x0424a256`), and not in the third (seed 1
+again: the run does not repeat exactly). The same steps without stress,
+with only the media part and with only the MAIN stalls ran clean, one run
+each. Whether that crash is the firmware's or a side effect of the
+injection is not settled.
+
 ### Two CDJ-2000 decks on one Pro DJ Link
 
 The `cdj2000-main` board has the SH7764 EtherC and an RTL8201CP PHY, so stock
