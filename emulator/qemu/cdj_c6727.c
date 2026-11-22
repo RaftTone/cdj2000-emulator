@@ -333,21 +333,30 @@ static uint64_t hpi_read(void *opaque, hwaddr off, unsigned size)
  * makes to the control words, +0x7b00..+0x7d3f and +0x8100..+0x813f, with the
  * value, the guest time and MAIN's pc and pr, to find who writes a word or to
  * compare the command streams of two runs.  The window is RAM, so gdb
- * watchpoints on it stop the guest at every hit; this does not.  The rate
- * words +0x7bc0 and +0x7bc4 (tempo and jog rewrite them all the time) and
- * +0x7bd4 are left out.  The counterpart of CDJ_DSP_READ_TRACE.
+ * watchpoints on it stop the guest at every hit; this does not.  The words
+ * MAIN rewrites all the time (the rate words +0x7bc0, +0x7bc4, +0x7bd4 and the
+ * ~333 Hz ones +0x7bc8, +0x7bcc, +0x7bd0, +0x7bdc, +0x7c00, +0x7c50..+0x7c60:
+ * 98 % of the lines of a stock run) are left out unless the value is "all".
+ * The counterpart of CDJ_DSP_READ_TRACE.
  */
+static bool window_trace_periodic(uint32_t wo)
+{
+    return wo == 0x7bc0 || wo == 0x7bc4 || wo == 0x7bc8 || wo == 0x7bcc || wo == 0x7bd0 || wo == 0x7bd4 ||
+           wo == 0x7bdc || wo == 0x7c00 || (wo >= 0x7c50 && wo <= 0x7c60);
+}
+
 static void window_write_trace(uint32_t wo, uint64_t val, unsigned size)
 {
-    static int trace = -1;
+    static int trace = -1;                 /* 0 off, 1 without the periodic words, 2 all */
     CPUState *cs = first_cpu;
     CPUSH4State *env = cs ? &SUPERH_CPU(cs)->env : NULL;
 
     if (trace < 0) {
-        trace = getenv("CDJ_DSP_WINDOW_TRACE") != NULL;
+        const char *v = getenv("CDJ_DSP_WINDOW_TRACE");
+        trace = v == NULL ? 0 : strcmp(v, "all") == 0 ? 2 : 1;
     }
     if (!trace || !((wo >= 0x7b00 && wo < 0x7d40) || (wo >= 0x8100 && wo < 0x8140)) ||
-        wo == 0x7bc0 || wo == 0x7bc4 || wo == 0x7bd4) {
+        (trace == 1 && window_trace_periodic(wo))) {
         return;
     }
     fprintf(stderr, "cdj2000-win: +0x%04x size %u = 0x%08x t=%.4f pc=%08x pr=%08x\n", wo, size, (uint32_t)val,

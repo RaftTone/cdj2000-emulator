@@ -1310,9 +1310,12 @@ apply. With it:
   model's window, not this core's). A line reads `cdj2000-win: +OFFSET size N =
   VALUE t=SECONDS pc=PC pr=PR`: the value as written, guest time, and MAIN's
   `pc` and `pr`, so a write names its writer without a gdb watchpoint
-  (those stop the guest at every hit on this RAM). The rate words `+0x7bc0`
-  and `+0x7bc4` and `+0x7bd4` are left out; tempo and jog rewrite them
-  continuously. Lines go to `qemu-stderr.log`;
+  (those stop the guest at every hit on this RAM). The words MAIN rewrites all
+  the time are left out (98 % of the lines of a stock run: the rate words
+  `+0x7bc0`, `+0x7bc4`, `+0x7bd4`, and the ones rewritten about 333 times a
+  second, `+0x7bc8`, `+0x7bcc`, `+0x7bd0`, `+0x7bdc`, `+0x7c00` and
+  `+0x7c50..+0x7c60`); `CDJ_DSP_WINDOW_TRACE=all` logs them too. Lines go to
+  `qemu-stderr.log`;
 - `CDJ_C6727_SLACK_US=N` -- hold MAIN while the core is more than N us
   behind the virtual clock (at least 50; 0 never holds it). Unset, the slack
   is one 100 us chunk: on the board MAIN reads the DSP's present, and the core
