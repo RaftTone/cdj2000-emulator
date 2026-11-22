@@ -19,7 +19,8 @@ A real deck that "freezes" can be four different things, and a tester only sees 
 Only signals the emulator already has are used, so it works on stock 4.33 and on a mod build alike:
 the co-simulation census in qemu.err (MAIN's guest time, the GUI's, the GUI records), the DSP event counter
 in qemu.err, the GUI frame file, the frames of this deck in the hub's link.pcap, the HMP monitor (PORT+1) for
-"running" or "paused", and MAIN's pc over the gdb stub (PORT+3; each sample halts the guest for a few
+"running" or "paused" (boot_vm holds the one monitor connection while it runs, so a silent monitor
+counts as stuck only when the gdb stub is silent too), and MAIN's pc over the gdb stub (PORT+3; each sample halts the guest for a few
 milliseconds and detaches).  An optional key probe (`--probe-key`) presses one panel key and watches whether
 the frame changes.
 
@@ -118,9 +119,10 @@ def verdict(m: dict) -> dict:
         name = "machine_stopped"
         why.append("the monitor says the VM is paused (a gdb client that left without c / D? "
                    "python -m tools.cdj_main.vm_resume PORT)")
-    elif m.get("monitor") is None:
+    elif m.get("monitor") is None and not pcs:
+        # a held monitor looks the same (boot_vm --frames keeps the one HMP connection): the gdb stub decides
         name = "machine_stopped"
-        why.append("QEMU's monitor does not answer: its main loop is stuck")
+        why.append("neither QEMU's monitor nor its gdb stub answers: its main loop is stuck")
     elif not main_runs and not moved(m.get("gui_t0"), m.get("gui_t1")) and not main_output \
             and (not pcs or pc_still):
         name = "machine_stopped"
@@ -264,7 +266,7 @@ def collect(args) -> dict:
          "link_frames": link, "pcs": pcs, "ticks": ticks, "hub_wait": bool(waits), "window_s": round(time.time() - start, 1),
          "frame_changes": (sum(a != b for a, b in zip(known, known[1:])) if len(known) > 1 else None),
          "probe": None}
-    if args.probe_key and m["monitor"] == "running":
+    if args.probe_key and (m["monitor"] == "running" or (m["monitor"] is None and pcs)):
         before = frame_hash(frame)
         press(port, args.probe_key)
         reacted, end = False, time.time() + args.probe_wait

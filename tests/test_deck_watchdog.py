@@ -60,9 +60,17 @@ def test_machine_stopped_when_everything_stands_still_and_names_a_hub_wait():
     assert (v["verdict"], v["exit"], v["waiting_on_hub"]) == ("machine_stopped", 3, True)
 
 
-@pytest.mark.parametrize("monitor", ["paused", None])
-def test_machine_stopped_when_qemu_is_paused_or_its_monitor_is_silent(monitor):
-    assert verdict(monitor=monitor)["verdict"] == "machine_stopped"
+def test_machine_stopped_when_qemu_is_paused():
+    assert verdict(monitor="paused")["verdict"] == "machine_stopped"
+
+
+def test_machine_stopped_when_the_monitor_and_the_gdb_stub_are_both_silent():
+    assert verdict(monitor=None, pcs=[])["verdict"] == "machine_stopped"
+
+
+def test_a_silent_monitor_is_not_a_stuck_machine_while_the_gdb_stub_answers():
+    # boot_vm holds the one HMP connection for the whole run
+    assert verdict(monitor=None, pcs=[1, 2, 3, 4, 5])["verdict"] == "running"
 
 
 def test_dead_when_the_process_is_gone():
