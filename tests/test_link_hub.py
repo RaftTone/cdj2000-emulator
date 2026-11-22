@@ -137,7 +137,7 @@ def sync_hub(tmp_path):
 def deck(hub, ident):
     """A connected deck: the hub's end is registered, the other end is returned to read what the hub sends."""
     here, there = socket.socketpair()
-    hub.clients[here] = dict(id=ident, buffer=bytearray(), rx=0, tx=0, t=0, promise=0, granted=-1, joined=False)
+    hub.clients[here] = dict(id=ident, buffer=bytearray(), out=bytearray(), events=1, rx=0, tx=0, t=0, promise=0, granted=-1, joined=False)
     hub.sel.register(here, 1, "deck")
     return here, there
 
