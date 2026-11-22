@@ -123,6 +123,7 @@ def board_exit(tmp_path, env_extra: dict[str, str]) -> subprocess.CompletedProce
     ("CDJ_SD_LATENCY_US", "1ms", "CDJ_SD_LATENCY_US: not a number of microseconds"),
     ("CDJ_USB_STALL", "50", "CDJ_USB_STALL: not EVERY:MS"),
     ("CDJ_MAIN_STALL", "2000", "CDJ_MAIN_STALL: not EVERY_US:MAX_US"),
+    ("CDJ_MAIN_STALL", "2000:100:all", "CDJ_MAIN_STALL: not EVERY_US:MAX_US"),
 ])
 def test_a_typo_stops_the_board(tmp_path, variable, value, message):
     done = board_exit(tmp_path, {variable: value})

@@ -1437,7 +1437,7 @@ python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRE
 | `CDJ_STRESS_SEED` | decimal seed of every draw, default 1. Each user draws from its own stream (`sd`, `usb`, `main`), so more reads on the stick do not move the card's draws or MAIN's stalls | | |
 | `CDJ_SD_LATENCY_US`, `CDJ_USB_LATENCY_US` | each read command (CMD17/CMD18, READ(10)) waits a further 0..N us, uniform, before its first data reaches the driver; on top of `CDJ_*_READ_BPS` | 1000 | 3000 |
 | `CDJ_SD_STALL`, `CDJ_USB_STALL` | `EVERY:MS`: one read command in EVERY, on average, waits a further 1..MS ms: the pause of a worn card or a stick's garbage collection. Each stall prints a line: `cdj2000-usb: stress: read READ(10) block B xN stalled MS ms t=T` | 200:20 | 50:150 |
-| `CDJ_MAIN_STALL` | `EVERY_US:MAX_US`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
+| `CDJ_MAIN_STALL` | `EVERY_US:MAX_US[:any]`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. A stall waits until MAIN could take an interrupt of the highest level (SR.BL clear, IMASK below 15); `:any` stalls anywhere. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
 | `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 1 ms is raised to that | 2000 | 25000 |
 | `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
 | `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
@@ -1466,7 +1466,11 @@ firmware the CPU was away: the RTOS tick, the DSP, the media and the GUI link
 went on, their interrupts are pending, every task is late. That is what a
 deck's cache misses, SDRAM waits and DMA on the bus do to it. Delaying the
 tick interrupt alone was the other candidate; it leaves every task's CPU
-budget as it was. Changing `-icount` shift on the fly would slow MAIN
+budget as it was. A stall never lands where MAIN runs fully masked
+(SR.BL set or IMASK 15): on the deck such a section is a few instructions,
+and stretching it by a millisecond makes a state the hardware cannot reach,
+an exception handler or a critical section that lasts a millisecond.
+`:any` keeps the old behaviour for comparison. Changing `-icount` shift on the fly would slow MAIN
 smoothly, but only in factors of two, and needs the same kind of patch.
 
 Reproducibility. With the same seed and binaries the injection is the same

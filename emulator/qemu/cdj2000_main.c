@@ -5322,45 +5322,73 @@ static void cdj_stress_setup(void)
  * and already jitters with the host; the setting is ignored with a warning.
  * Draws come from the "main" stream of CDJ_STRESS_SEED, so the same seed
  * stalls at the same guest times.  A summary goes to stderr every 10 s.
+ *
+ * A stall waits, in steps of 10 us, until MAIN could take an interrupt of
+ * the highest level (SR.BL clear and IMASK below 15).  A deck loses time
+ * there too, to interrupts and to the bus, but it does not stretch a
+ * section the firmware runs fully masked by milliseconds: that section is
+ * a few instructions on the real CPU, and a stall inside it made a state
+ * the hardware cannot reach (an exception handler or a critical section
+ * lasting a millisecond).  CDJ_MAIN_STALL=EVERY_US:MAX_US:any stalls
+ * anywhere, as the first version did.
  */
 typedef struct CdjMainStall {
     QEMUTimer *timer;
     CdjStressRng rng;
     uint64_t every_ns, max_ns;
-    uint64_t count;
+    uint64_t count, deferred;
     int64_t stolen_ns, report_ns;
+    bool anywhere;
+    CPUSH4State *env;
 } CdjMainStall;
+
+#define MAIN_STALL_RETRY_NS 10000
 
 static void cdj_main_stall_tick(void *opaque)
 {
     CdjMainStall *m = opaque;
-    int64_t ns = cdj_stress_range(&m->rng, 1, m->max_ns);
-    int64_t now;
+    int64_t ns, now;
 
+    if (!m->anywhere && ((m->env->sr >> SR_BL & 1)
+                         || (m->env->sr & 0xf0) == 0xf0)) {
+        m->deferred++;
+        timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                            + MAIN_STALL_RETRY_NS);
+        return;
+    }
+    ns = cdj_stress_range(&m->rng, 1, m->max_ns);
     icount_advance(ns);
     m->count++;
     m->stolen_ns += ns;
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (now >= m->report_ns) {
         fprintf(stderr, "cdj2000-stress: main t=%.3f: %" PRIu64 " stalls, "
-                "%.3f s of %.3f stalled\n", now / 1e9, m->count,
-                m->stolen_ns / 1e9, now / 1e9);
+                "%.3f s of %.3f stalled, %" PRIu64 " deferred while masked\n",
+                now / 1e9, m->count, m->stolen_ns / 1e9, now / 1e9,
+                m->deferred);
         m->report_ns = now + 10 * NANOSECONDS_PER_SECOND;
     }
     timer_mod(m->timer, now + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
 }
 
-static void cdj_main_stall_init(void)
+static void cdj_main_stall_init(SuperHCPU *cpu)
 {
-    const char *spec = getenv("CDJ_MAIN_STALL");
+    const char *env = getenv("CDJ_MAIN_STALL");
+    g_autofree char *spec = g_strdup(env ? env : "");
+    size_t len = strlen(spec);
+    bool anywhere = len > 4 && !strcmp(spec + len - 4, ":any");
     uint64_t every_us, max_us;
     CdjMainStall *m;
 
-    if (!spec || !*spec) {
+    if (!*spec) {
         return;
     }
+    if (anywhere) {
+        spec[len - 4] = '\0';
+    }
     if (!cdj_stress_pair(spec, &every_us, &max_us)) {
-        error_report("cdj2000: CDJ_MAIN_STALL: not EVERY_US:MAX_US: %s", spec);
+        error_report("cdj2000: CDJ_MAIN_STALL: not EVERY_US:MAX_US[:any]: %s",
+                     env);
         exit(1);
     }
     if (!every_us || !max_us) {
@@ -5374,13 +5402,17 @@ static void cdj_main_stall_init(void)
     m = g_new0(CdjMainStall, 1);
     m->every_ns = every_us * 1000;
     m->max_ns = max_us * 1000;
+    m->anywhere = anywhere;
+    m->env = &cpu->env;
     cdj_stress_rng_init(&m->rng, cdj_stress_seed, "main");
     m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_main_stall_tick, m);
     timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
                         + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
     fprintf(stderr, "cdj2000-stress: main stalls 1..%" PRIu64 " us every "
-            "1..%" PRIu64 " us of guest time (CDJ_MAIN_STALL, seed %" PRIu64
-            ")\n", max_us, 2 * every_us, cdj_stress_seed);
+            "1..%" PRIu64 " us of guest time, %s (CDJ_MAIN_STALL, seed %"
+            PRIu64 ")\n", max_us, 2 * every_us,
+            anywhere ? "anywhere" : "never while fully masked",
+            cdj_stress_seed);
 }
 
 static void cdj2000_main_init(MachineState *machine)
@@ -5399,7 +5431,7 @@ static void cdj2000_main_init(MachineState *machine)
     cdj_stress_setup();
     cdj_nxs_profile = !strcmp(object_get_typename(OBJECT(machine)), MACHINE_TYPE_NAME("cdj2000nxs-main"));
     cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
-    cdj_main_stall_init();
+    cdj_main_stall_init(cpu);
 
     memory_region_init_ram(sdram, NULL, "cdj2000.sdram", machine->ram_size,
                            &error_fatal);
