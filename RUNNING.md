@@ -1483,16 +1483,17 @@ neighbouring seeds.
 
 First use, 22.11.2026 (stock MAIN 4.33 and GUI 4.20, two clones of the
 `aconcert` card as stick and SD card, 31 LOADs and source switches in
-300 guest seconds, `cosim_scenario` with the DSP model): with
-`CDJ_STRESS=heavy` MAIN stopped twice in three runs (seeds 1 and 2: the
-RTOS tick stands still at 93 s and at 205 s; in the second, read through
-the monitor, MAIN sat in its fatal-exception loop at `0x042a4580` with
-`SR.BL` set, EXPEVT `0x0E0`, an address error on a read in the list walk
-at `0x0424a256`), and not in the third (seed 1
-again: the run does not repeat exactly). The same steps without stress,
-with only the media part and with only the MAIN stalls ran clean, one run
-each. Whether that crash is the firmware's or a side effect of the
-injection is not settled.
+300 guest seconds, `cosim_scenario` with the DSP model, 22 runs). MAIN
+stopped in its fatal-exception loop (an address error in a heap walk) in 6
+of them, always at a source switch or the LOAD after one: 4 of 5 with
+`CDJ_STRESS=heavy` and the MAIN stall allowed anywhere (`:any`), 1 of 4 with
+the stall kept out of masked sections, 1 of 7 with media stress alone
+(`CDJ_MAIN_STALL=0:0`), 0 of 4 with MAIN stalls alone and 0 of 1 without
+stress. So the media part is enough to make it; the stall that may land
+inside a masked section makes it far more frequent, which is why stalls are
+now kept out of such sections by default. The crash itself is the
+firmware's to explain: a block on the free list of the export-database
+heap has its two header words overwritten.
 
 ### Two CDJ-2000 decks on one Pro DJ Link
 
