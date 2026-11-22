@@ -225,7 +225,11 @@ in the GUI log when the core wrote any of them after its scan:
 
     ppi scanout: frame 4711 torn, 37 rows (101..137) written after their scan, start 0x50db38, t81.204; 3 of 4711 frames torn
 
-(every one of the first hundred, then one in a hundred).  A torn frame is the proof that the deck showed
+(every one of the first hundred, then one in a hundred).  Evidence that the pacing is on comes with it: the first three
+frames and every six-hundredth log `ppi scanout: frame 2 scanned over 16.4 ms (255 rows, t1.234)`, the guest time from
+row 0 to the last row (back to back it would read about 0 ms).  `BFIN_PPI_SCANOUT_TEAR=N` is a positive control for the
+detector: once row N of a frame has gone out, the simulator flips a byte in the source of row 0, as a core writing
+into the buffer being scanned would, so every frame must then be reported torn (1 row, 0..0).  A torn frame is the proof that the deck showed
 something no instant of the buffer holds; none in a run means the firmware only draws into buffers the panel is
 not scanning, and a glitch on the deck then has another cause.  It works on the wall clock and the virtual
 base; `BFIN_PPI_DMA_DELAY` still wins when set.  The cost is an event per row, about 15,000 a second of guest
