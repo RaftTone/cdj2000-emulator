@@ -71,3 +71,10 @@ def test_off_kills_the_whole_group_without_a_word(tmp_path):
     finally:
         if launcher.poll() is None:
             launcher.kill()
+
+
+@pytest.mark.parametrize("script", ["two-decks.sh", "peer-power.sh"])
+def test_the_scripts_keep_the_decks_alive_after_their_launchers_exit(script):
+    # cosim_scenario --keep ends; without this boot_vm sees its parent go and shuts the deck down
+    text = (peer_power.ROOT / "scripts" / script).read_text()
+    assert "export CDJ_NO_PARENT_WATCH=1" in text

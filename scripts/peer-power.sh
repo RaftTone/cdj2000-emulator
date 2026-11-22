@@ -12,6 +12,7 @@ set -e
 OUT=${1:?out dir (relative to the repo root)}; A=${2:?port A}; B=${3:?port B}; CARD=${4:-runs/cards/aconcert/card.img}
 GAP=${GAP:-20}; KEY=${KEY:-19.4}
 cd "$(dirname "$0")/.."
+export CDJ_NO_PARENT_WATCH=1      # the decks outlive the scenario processes (two-decks.sh sets it too; peer_power on inherits it)
 STOP_B=library THEN_B="link:8,17.0:8,17.0:8,17.0:8,16.0:5" scripts/two-decks.sh "$OUT" "$A" "$B" "$CARD"
 PY=.venv/bin/python
 MAC_A=02:00:00:00:00:02

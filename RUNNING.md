@@ -1498,6 +1498,13 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
   screen, so a static frame alone is only called blocked when the GUI records have also stopped or a key probe fails.
   `scripts/peer-power.sh OUT PORT_A PORT_B` runs the whole scenario: A plays, B loads A's track over LINK and plays, B is
   cut and powered on, A is watched before, during and after.
+  **Kept decks need `CDJ_NO_PARENT_WATCH=1`.** `cosim_scenario --keep` exits and leaves the machine to run on, but `boot_vm`
+  polls its parent's pid (no lifeline pipe from a launcher that is not its own parent) and shuts the deck down with
+  "launcher pipe closed"; every watchdog verdict is then `dead`. `two-decks.sh` and `peer-power.sh` export it. `peer_power on`
+  needs nothing of its own: it starts `cosim_scenario --manual --keep`, which stays alive as long as the deck does, and it
+  inherits the variable anyway. For a hand-started `--keep` deck, set it yourself (or use `nohup`).
+  The watchdog does not need the HMP monitor: `boot_vm --frames` holds the only connection, so a silent monitor is read as
+  "stuck" only when the gdb stub (which `--pc-samples` uses) is silent as well.
 - `--replay CAPTURE.pcap` plays a real deck's traffic into the segment instead
   of a second emulated deck (`--replay-renumber 1:2` when the capture's player
   number collides with the emulated one). A recording cannot serve media, so

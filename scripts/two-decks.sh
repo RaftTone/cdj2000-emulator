@@ -20,6 +20,9 @@ THEN_A=${THEN_A:-}; THEN_B=${THEN_B:-}
 # ROOT_ROW=4 PLAYLIST_ROW=0)
 ROOT_ROW=${ROOT_ROW:-0}; PLAYLIST_ROW=${PLAYLIST_ROW:-4}
 cd "$(dirname "$0")/.."
+# --keep leaves the decks to outlive the scenario processes that started them; boot_vm would otherwise see its
+# parent go ("launcher pipe closed") and shut the machine down
+export CDJ_NO_PARENT_WATCH=1
 H=$OUT/hub
 rm -rf "$H" "$OUT/a" "$OUT/b" "runs/tmp-$A" "runs/tmp-$B"
 mkdir -p "$H"
