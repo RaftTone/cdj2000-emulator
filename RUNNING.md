@@ -1298,6 +1298,11 @@ apply. With it:
 - `CDJ_DSP_PCM_TAP=FILE.wav` -- every frame the DSP sends to the DAC, 44.1 kHz
   16-bit stereo on the DSP's own clock; the header is rewritten every second,
   so a run stopped with `taskkill /F` still leaves a valid file;
+- `CDJ_DSP_SPDIF_TAP=FILE.wav` -- the same for McASP2, the S/PDIF transmitter
+  (the coaxial digital out): same file format, same clock, same log lines
+  ("S/PDIF tap frame N ..."). Off unless set. With both taps set, the two
+  outputs of one run can be compared frame for frame; the stock sends the
+  same samples to both, within one LSB of rounding on some frames;
 - `CDJ_C6727_REPORT_S=N` -- a status line every N s of guest time (`ms
   behind` is the core's lag behind the virtual clock now, then its range
   since the last line in us, + behind, and the McASP halves the core has held
