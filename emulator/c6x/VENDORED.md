@@ -45,6 +45,14 @@ strict C67x+):
   behaviour. Cause: NEW FIRMWARE 1.2-test15 carried two C64x `mvk .L1` words (gas without `-march`
   for `zero .L1`) that the C66x core ran and that hung a real deck's DSP.
 
+11.12.2026, `c66x_decode.h`, `c66x_exec.c`, `c66x_mem.c` (aligned access):
+
+- `classify` gives each load and store `amask`, the address bits the C67x+ drops (size - 1; 0 for bytes and
+  the `ldn` / `stn` forms). `do_load`, `do_store` and `fop_run`'s fast forms align the address down
+  (`EA_ALIGN`), count it, and log the first 32 (`c6x: misaligned N-byte access at A by the packet at P`).
+  Every interpreted path takes them, the packet cache included. Compiled modules (`C66X_JIT`) do not:
+  they run only where their bytes match the image they were built from.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

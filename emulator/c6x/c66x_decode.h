@@ -81,6 +81,7 @@ typedef struct c66x_insn {
     uint64_t pk_xmask;   /* registers read through a cross path: stall if written at E1 */
     int32_t  ea_delta;   /* load/store at base register + this, no write-back (mfast) */
     uint8_t  mfast;      /* nonzero: that form; bits 0-2 size, 3 sign-extend, 4 pre-/5 post-modify base, 6 stdw */
+    uint8_t  amask;      /* load/store: the address bits the silicon drops (size - 1; 0 for bytes and the ldn / stn forms) */
     uint32_t pk_next;    /* address after that packet                         */
 } c66x_insn;
 

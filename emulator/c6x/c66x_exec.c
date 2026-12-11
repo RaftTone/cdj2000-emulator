@@ -244,9 +244,22 @@ static void take_branch(c66x_core *c, uint32_t target, xctx *x)
 
 static void spl_start(c66x_core *c, const c66x_insn *in, xctx *x);
 
+/* An address off its access size: the C6000 silicon drops the low bits (the emulator used the byte address and so hid docs/460's bug of the
+ * stems mix).  Counted, and the first few logged with the packet's address. */
+static uint64_t c6x_misaligned;         /* a file counter, not in c66x_stats: the JIT modules are built against the core's layout */
+static uint32_t ea_misaligned(c66x_core *c, const c66x_insn *in, uint32_t ea)
+{
+    if (c6x_misaligned++ < 32)
+        fprintf(stderr, "c6x: misaligned %u-byte access at 0x%08x by the packet at 0x%08x: aligned down to 0x%08x\n",
+                in->amask + 1u, ea, c->exec_pc, ea & ~(uint32_t)in->amask);
+    return ea & ~(uint32_t)in->amask;
+}
+#define EA_ALIGN(c, in, ea) (((ea) & (in)->amask) ? ea_misaligned(c, in, ea) : (ea))
+
 static inline void do_load(c66x_core *c, const c66x_insn *in)
 {
     uint32_t ea = mem_ea(c, &in->op[0]);
+    ea = EA_ALIGN(c, in, ea);
     uint64_t val;
     switch (in->sub) {
     case LD_B:  val = (uint32_t)(int8_t)mem_read(c, ea, 1); break;
@@ -263,6 +276,7 @@ static inline void do_store(c66x_core *c, const c66x_insn *in, uint32_t pce1)
 {
     uint64_t val = opval(c, &in->op[0], pce1);
     uint32_t ea = mem_ea(c, &in->op[1]);
+    ea = EA_ALIGN(c, in, ea);
     if (in->sub == LD_B) store_defer(c, ea, (uint32_t)val, 1);
     else if (in->sub == LD_H) store_defer(c, ea, (uint32_t)val, 2);
     else if (in->sub == LD_DW) {
@@ -311,6 +325,7 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                 if (in->mfast & 0x20)
                     ea = base;
             }
+            ea = EA_ALIGN(c, in, ea);
             ramreg *rr = &c->ram[c->last_ram];
             /* mem_read's RAM path, minus the idle tracker when it would act */
             if ((!c->idle_armed || c->isr_depth || c->idle_fx)
@@ -338,6 +353,7 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                 if (in->mfast & 0x20)
                     ea = base;
             }
+            ea = EA_ALIGN(c, in, ea);
             if (in->mfast & 0x40) {
                 /* stdw: low word at ea, high word at ea + 4 */
                 uint32_t hi = c->reg[op[0].reg_hi];

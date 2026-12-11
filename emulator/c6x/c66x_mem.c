@@ -458,6 +458,7 @@ static void classify(c66x_insn *in)
     case H_B: case H_BDEC: case H_BPOS: in->isbranch = 1; break;
     case H_LOAD:   in->xnops = in->prot ? 4 : 0; break;
     }
+    in->amask = 0;
     switch (in->handler) {
     case H_LOAD: case H_STORE:
         if (!strcmp(nm, "ldb") || !strcmp(nm, "stb")) in->sub = LD_B;
@@ -467,6 +468,9 @@ static void classify(c66x_insn *in)
         /* exact names: "ldw" contains "dw" and must stay a 4-byte access */
         else if (!strcmp(nm, "lddw") || !strcmp(nm, "ldndw")
                  || !strcmp(nm, "stdw") || !strcmp(nm, "stndw")) in->sub = LD_DW;
+        /* SPRU732 3.8.3: a load or store ignores the low address bits of its size; only the ldn / stn forms take any byte address */
+        in->amask = !strncmp(nm, "ldn", 3) || !strncmp(nm, "stn", 3) ? 0
+                  : in->sub == LD_B || in->sub == LD_BU ? 0 : in->sub == LD_H || in->sub == LD_HU ? 1 : in->sub == LD_DW ? 7 : 3;
         break;
     case H_ADDA: case H_SUBA:
         in->sub = nm[4] == 'b' ? 0 : nm[4] == 'h' ? 1 : nm[4] == 'w' ? 2 : 3;
