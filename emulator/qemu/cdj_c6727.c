@@ -7,6 +7,7 @@
 #include "cdj_dsp_host.h"
 #include "cdj_c6727_dmax.h"
 #include "cdj_c6727_audio.h"
+#include "cdj_dsp_pace.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
@@ -60,6 +61,15 @@
  *                           place of the board's; 0 turns the skip off
  *   CDJ_HPI_DUMP=<dir>      at exit, save internal RAM and the first MiB of
  *                           SDRAM as <dir>/iram.bin and <dir>/sdram.bin
+ *   CDJ_C6727_L1P_WATCH=1|<lo>:<hi>[:<prefetch>]  the program-cache watch
+ *                           (c66x_watch_fetches) on the HPI window page
+ *                           0x10030000..0x1003FFFF or on [lo, hi]: logs the
+ *                           first fetch of each 32-byte line and every HPI or
+ *                           dMAX store that changes a line the core fetched
+ *                           and still holds decoded. The core has no L1P: on
+ *                           the chip such a line runs its old words until it
+ *                           is evicted or invalidated. prefetch (default 4):
+ *                           lines after a fetched one taken as fetched too
  */
 
 #define IRAM_BASE       0x10000000u
@@ -115,6 +125,9 @@ typedef struct CdjC6727 {
     uint32_t idle_head, idle_lo, idle_hi;
 
     Notifier exit;
+
+    const char *l1p_writer;     /* who is storing: the HPI unless the dMAX */
+    uint64_t l1p_first, l1p_stale, l1p_stale_pre;
 
     /* The lines the behavioural model prints (cdj2000_dsp_model.c), so the
      * runners (cosim_scenario) read a run of the real DSP the same way: MAIN's
@@ -230,7 +243,61 @@ static void dmax_stored(void *opaque, uint32_t addr, uint32_t len)
 {
     CdjC6727 *s = opaque;
 
+    s->l1p_writer = "dMAX";
     c66x_invalidate(s->host.core, addr, len);
+    s->l1p_writer = NULL;
+}
+
+#define L1P_LOG_FIRST   4096
+#define L1P_LOG_STALE   1024
+
+static double dsp_seconds(CdjC6727 *s, uint64_t cycle)
+{
+    return (double)cycle * CDJ_DSP_CHUNK_NS / s->host.cycles_per_chunk / 1e9;
+}
+
+static void l1p_event(c66x_core *core, void *opaque, int event, uint32_t addr,
+                      uint32_t line, uint64_t cycle, uint32_t pc,
+                      int prefetched)
+{
+    CdjC6727 *s = opaque;
+
+    if (event == C66X_FETCH_FIRST) {
+        if (s->l1p_first++ < L1P_LOG_FIRST) {
+            fprintf(stderr, "c6727.l1p: first fetch of line 0x%08x at 0x%08x"
+                    ", cycle %" PRIu64 " t=%.6f\n", line, pc, cycle,
+                    dsp_seconds(s, cycle));
+        }
+        return;
+    }
+    s->l1p_stale_pre += prefetched;
+    if (s->l1p_stale++ < L1P_LOG_STALE) {
+        fprintf(stderr, "c6727.l1p: %s write into cached code at 0x%08x "
+                "(line 0x%08x fetched at cycle %" PRIu64 " t=%.6f by PC "
+                "0x%08x%s), now cycle %" PRIu64 " t=%.6f\n",
+                s->l1p_writer ? s->l1p_writer : "HPI", addr, line, cycle,
+                dsp_seconds(s, cycle), pc,
+                prefetched ? ", prefetched past it" : "",
+                c66x_get_cycle(core), dsp_seconds(s, c66x_get_cycle(core)));
+    }
+}
+
+static void l1p_watch(CdjC6727 *s, c66x_core *core)
+{
+    const char *w = getenv("CDJ_C6727_L1P_WATCH");
+    unsigned long lo = 0x10030000, hi = 0x1003FFFF, pre = 4;
+
+    if (!w || !*w || !strcmp(w, "0")) {
+        return;
+    }
+    if (strcmp(w, "1") && sscanf(w, "%lx:%lx:%lu", &lo, &hi, &pre) < 2) {
+        warn_report("c6727: CDJ_C6727_L1P_WATCH=%s: want 1 or lo:hi[:prefetch]",
+                    w);
+        return;
+    }
+    c66x_watch_fetches(core, lo, hi, pre, l1p_event, s);
+    info_report("c6727: program-cache watch on 0x%08lx..0x%08lx, prefetch %lu"
+                " lines", lo, hi, pre);
 }
 
 static void dmax_set_irq(void *opaque, int line, int level)
@@ -272,6 +339,7 @@ static void dsp_attach(CdjC6727 *s)
     c66x_map_ram(core, IRAM_BASE, IRAM_SIZE, s->iram);
     c66x_map_ram(core, SDRAM_BASE, SDRAM_SIZE, s->sdram);
     c66x_hook_pc(core, CREG9_FUNC, creg9_hook, s);
+    l1p_watch(s, core);
 
     const char *idle = getenv("CDJ_C6727_IDLE");
     unsigned long h = s->idle_head, lo = s->idle_lo, hi = s->idle_hi;
@@ -393,6 +461,11 @@ static void c6727_exit_report(Notifier *n, void *data)
     if (dir && *dir) {
         cdj_dsp_dump_mem(dir, "iram.bin", s->iram, IRAM_SIZE);
         cdj_dsp_dump_mem(dir, "sdram.bin", s->sdram, MiB);
+    }
+    if (getenv("CDJ_C6727_L1P_WATCH")) {
+        info_report("c6727.l1p: %" PRIu64 " first fetches, %" PRIu64 " stores "
+                    "into fetched code (%" PRIu64 " into prefetched lines)",
+                    s->l1p_first, s->l1p_stale, s->l1p_stale_pre);
     }
     cdj_dmax_report(&s->dmax);
     cdj_dsp_host_report(&s->host);

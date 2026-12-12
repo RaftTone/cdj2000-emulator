@@ -106,6 +106,21 @@ void c66x_watch_writes(c66x_core *c, uint32_t lo, uint32_t hi,
  * decoded instructions there. Stores made by the core itself need no call. */
 void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len);
 
+/* Local change (cdj2000-emulator, 12.12.2026): a program-cache watch on
+ * [lo, hi], by 32-byte lines (one fetch packet). FIRST: the core fetched the
+ * line for the first time since a host master changed it (addr = the fetch,
+ * pc = the packet). PREFETCH lines after a fetched one count as fetched too,
+ * marked prefetched: the fetch stages run up to that many packets ahead of a
+ * branch. STALE: a host master (c66x_invalidate) changed bytes of a line the
+ * core had fetched (addr = the store; cycle and pc of the fetch). A store of
+ * the bytes already there is not one. One core per process. */
+enum { C66X_FETCH_FIRST = 0, C66X_FETCH_STALE = 1 };
+typedef void (*c66x_fetch_fn)(c66x_core *c, void *opaque, int event,
+                              uint32_t addr, uint32_t line, uint64_t cycle,
+                              uint32_t pc, int prefetched);
+void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned prefetch, c66x_fetch_fn fn, void *opaque);
+
 /* Busy-wait skipping. The app has no IDLE instruction: its main loop (head
  * 0x80076F00) polls. Declare the head; when one complete head-to-head
  * iteration stored nothing outside [stack_lo, stack_hi), touched no bus

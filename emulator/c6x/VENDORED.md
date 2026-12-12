@@ -52,6 +52,13 @@ strict C67x+):
   (`EA_ALIGN`), count it, and log the first 32 (`c6x: misaligned N-byte access at A by the packet at P`).
   Every interpreted path takes them, the packet cache included. Compiled modules (`C66X_JIT`) do not:
   they run only where their bytes match the image they were built from.
+12.12.2026, `c66x.h`, `c66x_mem.c` (a program-cache watch for the C6727):
+
+- `c66x_watch_fetches(core, lo, hi, prefetch, fn, opaque)` reports the first fetch of each 32-byte line in
+  [lo, hi] (from `fetch_insn`, when a slot is decoded) and every host store (`c66x_invalidate`) that changes
+  the bytes of a line the core fetched, with the cycle and the packet of that fetch. The core has no L1P, so
+  it runs what the host wrote at once; on the chip a cached line keeps its old words. The state is a file
+  static (one core per process), not a field of the core: the JIT modules are built against its layout.
 
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.

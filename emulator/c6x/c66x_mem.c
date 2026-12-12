@@ -44,6 +44,83 @@ void invalidate_code(c66x_core *c, uint32_t a, uint32_t n)
 static void idle_dma_store(c66x_core *c, uint32_t addr, uint32_t len);
 static void idle_rs_follow(c66x_core *c, uint32_t a, uint32_t n);
 
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_watch_fetches. File
+ * state, not in the core: the JIT modules are built against its layout. */
+static struct {
+    c66x_core *core;
+    uint32_t lo, nlines;
+    unsigned prefetch;
+    c66x_fetch_fn fn;
+    void *opaque;
+    struct fw_line {
+        uint64_t cycle;
+        uint32_t pc;
+        uint8_t state;          /* 0 not fetched, 1 fetched, 2 prefetched */
+        uint8_t bytes[32];      /* as fetched */
+    } *line;
+} fw;
+
+void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned prefetch, c66x_fetch_fn fn, void *opaque)
+{
+    free(fw.line);
+    memset(&fw, 0, sizeof fw);
+    if (!fn || hi < lo)
+        return;
+    lo &= ~31u;
+    fw.nlines = (hi - lo) / 32 + 1;
+    fw.line = calloc(fw.nlines, sizeof fw.line[0]);
+    fw.core = c;
+    fw.lo = lo;
+    fw.prefetch = prefetch;
+    fw.fn = fn;
+    fw.opaque = opaque;
+}
+
+static void fw_take(c66x_core *c, uint32_t i, uint32_t pc, uint8_t state)
+{
+    struct fw_line *l = &fw.line[i];
+    uint8_t *p = ram_ptr(c, fw.lo + i * 32, 32);
+
+    l->cycle = c->cycle;
+    l->pc = pc;
+    l->state = state;
+    if (p)
+        memcpy(l->bytes, p, 32);
+}
+
+static void fw_fetch(c66x_core *c, uint32_t a)
+{
+    uint32_t i = (a - fw.lo) >> 5;
+
+    if (fw.line[i].state != 1) {
+        fw_take(c, i, a, 1);
+        fw.fn(c, fw.opaque, C66X_FETCH_FIRST, a, fw.lo + i * 32, c->cycle, a, 0);
+    }
+    for (uint32_t k = 1; k <= fw.prefetch && i + k < fw.nlines; k++)
+        if (!fw.line[i + k].state)
+            fw_take(c, i + k, a, 2);
+}
+
+static void fw_store(c66x_core *c, uint32_t addr, uint32_t len)
+{
+    uint64_t base = fw.lo, top = base + fw.nlines * 32ull, a1 = (uint64_t)addr + len;
+
+    if (a1 <= base || addr >= top)
+        return;
+    uint32_t i = addr > base ? (uint32_t)(addr - base) >> 5 : 0;
+    uint32_t j = (uint32_t)((a1 < top ? a1 : top) - 1 - base) >> 5;
+    for (; i <= j; i++) {
+        struct fw_line *l = &fw.line[i];
+        uint8_t *p = ram_ptr(c, fw.lo + i * 32, 32);
+        if (!l->state || !p || !memcmp(p, l->bytes, 32))
+            continue;
+        uint32_t at = addr > fw.lo + i * 32 ? addr : fw.lo + i * 32;
+        fw.fn(c, fw.opaque, C66X_FETCH_STALE, at, fw.lo + i * 32, l->cycle, l->pc, l->state == 2);
+        l->state = 0;
+    }
+}
+
 void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len)
 {
     if (c->rec && len) {
@@ -55,6 +132,8 @@ void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len)
             fwrite(p, 1, len, c->rec);
         }
     }
+    if (len && fw.core == c)
+        fw_store(c, addr, len);
     if (len)
         invalidate_code(c, addr, len);
     if (len && (c->idle_armed || c->idle_isr_disarmed)) {
@@ -566,6 +645,8 @@ c66x_insn *fetch_insn(c66x_core *c, uint32_t a)
         classify(in);
         b->valid |= 1u << slot;
         c->st.decodes++;
+        if (fw.core == c && a - fw.lo < fw.nlines * 32u)
+            fw_fetch(c, a);
     }
     return &b->insn[slot];
 }
