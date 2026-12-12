@@ -67,3 +67,7 @@ def test_c66x_memory_wait_states(tmp_path):
 
 def test_c66x_write_port_conflicts(tmp_path):
     _run_core_stub(tmp_path, 'c66x-wport')
+
+
+def test_c66x_probe(tmp_path):
+    _run_core_stub(tmp_path, 'c66x-probe')

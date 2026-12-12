@@ -296,6 +296,8 @@ static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
             /* Hooks fire in the general loop: hand only the hooked packet to it. */
             if (c->nhooks && find_hook(c, c->pc))
                 return FAST_HANDOFF;
+            if (__builtin_expect(c66x_nprobes != 0, 0) && probe_run(NULL, c->pc))
+                return FAST_HANDOFF;
             uint32_t pc = c->pc;
             const pkc_ent *pe = &c->pkc[PKC_SLOT(pc)];
             if (pe->pc != pc || !pe->first)
@@ -721,6 +723,8 @@ c66x_stop c66x_step(c66x_core *c, uint64_t budget, uint64_t *executed)
                 stop = C66X_STOP_IDLE;
                 break;
             }
+            if (__builtin_expect(c66x_nprobes != 0, 0))
+                probe_run(c, c->pc);
             hook *hk = c->nhooks ? find_hook(c, c->pc) : NULL;
             if (hk) {
                 if (hk->fn(c, hk->opaque)) {

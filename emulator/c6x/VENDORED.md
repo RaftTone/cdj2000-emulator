@@ -74,6 +74,11 @@ strict C67x+):
   through one unit's port, or into one register, in one cycle are counted and logged. Load data and compiled
   code are not checked.
 
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_mem.c`, `c66x_step.c` (probes):
+
+- `c66x_probe_pc(core, pc, fn, opaque)` calls fn before the execute packet at pc, which then runs as usual
+  (a hook replaces its packet). `fast_cycles` hands that packet to the general loop, which calls the probes.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

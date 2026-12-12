@@ -174,6 +174,34 @@ void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t
     wp.port[s][in->unit] = in;
 }
 
+unsigned c66x_nprobes;
+static struct {
+    uint32_t pc;
+    void (*fn)(c66x_core *c, void *opaque);
+    void *opaque;
+} probes[8];
+
+void c66x_probe_pc(c66x_core *c, uint32_t pc,
+                   void (*fn)(c66x_core *c, void *opaque), void *opaque)
+{
+    (void)c;
+    if (c66x_nprobes < 8)
+        probes[c66x_nprobes++] = (typeof(probes[0])){ pc, fn, opaque };
+}
+
+/* c NULL: only say whether a probe sits at pc. */
+int probe_run(c66x_core *c, uint32_t pc)
+{
+    int hit = 0;
+    for (unsigned i = 0; i < c66x_nprobes; i++)
+        if (probes[i].pc == pc) {
+            hit = 1;
+            if (c)
+                probes[i].fn(c, probes[i].opaque);
+        }
+    return hit;
+}
+
 static void fw_take(c66x_core *c, uint32_t i, uint32_t pc, uint8_t state)
 {
     struct fw_line *l = &fw.line[i];

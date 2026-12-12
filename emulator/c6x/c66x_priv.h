@@ -196,6 +196,10 @@ extern struct c66x_wport {
 } c66x_wport;
 void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t load);
 
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_probe_pc. */
+extern unsigned c66x_nprobes;
+int probe_run(c66x_core *c, uint32_t pc);   /* nonzero: a probe sits at pc */
+
 static inline uint8_t *ram_ptr(c66x_core *c, uint32_t a, unsigned n)
 {
     ramreg *r = &c->ram[c->last_ram];
