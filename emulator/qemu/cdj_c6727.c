@@ -70,6 +70,9 @@
  *                           the chip such a line runs its old words until it
  *                           is evicted or invalidated. prefetch (default 4):
  *                           lines after a fetched one taken as fetched too
+ *   CDJ_C6727_WPORT=1       log write-port conflicts (c66x_check_write_ports):
+ *                           two results through one unit's port, or into one
+ *                           register, in one cycle; counted at exit
  *
  * Timing closer to the chip, each off by default:
  *   CDJ_C6727_SDRAM_STALL=<read>:<write>  wait states per SDRAM access
@@ -395,6 +398,12 @@ static void dsp_attach(CdjC6727 *s)
     c66x_hook_pc(core, CREG9_FUNC, creg9_hook, s);
     l1p_watch(s, core);
 
+    const char *wport = getenv("CDJ_C6727_WPORT");
+
+    if (wport && *wport && strcmp(wport, "0")) {
+        c66x_check_write_ports(core, 1);
+    }
+
     if (stall) {
         c66x_set_mem_stall(core, SDRAM_BASE, SDRAM_BASE + SDRAM_SIZE - 1, rd, wr);
         info_report("c6727: SDRAM wait states %u per read, %u per write", rd, wr);
@@ -532,6 +541,10 @@ static void c6727_exit_report(Notifier *n, void *data)
                         "%" PRIu64 " wait cycles", ms.reads, ms.writes,
                         ms.cycles);
         }
+    }
+    if (s->host.core && getenv("CDJ_C6727_WPORT")) {
+        info_report("c6727: %" PRIu64 " write-port conflicts",
+                    c66x_write_port_conflicts(s->host.core));
     }
     if (getenv("CDJ_C6727_L1P_WATCH")) {
         info_report("c6727.l1p: %" PRIu64 " first fetches, %" PRIu64 " stores "

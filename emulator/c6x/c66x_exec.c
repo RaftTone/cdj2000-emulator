@@ -310,6 +310,8 @@ static inline void store_word_fast(c66x_core *c, uint32_t ea, uint32_t v)
 int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
 {
     const c66x_operand *op = in->op;
+    if (__builtin_expect(c66x_wport.on, 0))
+        c66x_wport.in = in;
     HC(fop, in->fop);
     if (in->fop == F_NOP)
         return 0;
@@ -436,6 +438,8 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
     case F_EXTU:   r = (a << (op[1].val & 31)) >> (op[2].val & 31); dst = 3; break;
     default:       return 0;
     }
+    if (__builtin_expect(c66x_wport.on, 0))
+        wport_note(c, 0, WK_REG, op[dst].reg, 0);
     if (c->imm_n < IMM_DEPTH)
         c->imm[c->imm_n++] = (wq_ent){ WK_REG, op[dst].reg, 0, r };
     return 0;
@@ -454,6 +458,8 @@ void exec_insn(c66x_core *c, c66x_insn *in, xctx *x)
 
     c->st.insns++;
     HC(handler, h);
+    if (__builtin_expect(c66x_wport.on, 0))
+        c66x_wport.in = in;
 
     if (in->xnops > x->extra_nops)
         x->extra_nops = in->xnops;

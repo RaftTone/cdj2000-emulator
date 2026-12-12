@@ -189,6 +189,12 @@ extern struct c66x_mstall {
         }                                                                  \
     } while (0)
 
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_check_write_ports. */
+extern struct c66x_wport {
+    int on;
+    const c66x_insn *in;        /* the instruction now executing */
+} c66x_wport;
+void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t load);
 
 static inline uint8_t *ram_ptr(c66x_core *c, uint32_t a, unsigned n)
 {
@@ -304,6 +310,8 @@ static inline hook *find_hook(c66x_core *c, uint32_t pc)
 static inline void sched(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx,
                          uint32_t val, uint8_t load)
 {
+    if (__builtin_expect(c66x_wport.on, 0) && !c->jit_cap)
+        wport_note(c, delay, kind, idx, load);
     if (__builtin_expect(c->jit_cap != NULL, 0)) {
         c66x_jit_cap *cap = c->jit_cap;
         if (cap->n < C66X_JIT_CAP)

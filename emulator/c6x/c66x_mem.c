@@ -100,6 +100,80 @@ void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out)
     out->cycles = c66x_mstall.cycles;
 }
 
+struct c66x_wport c66x_wport;
+static struct {
+    uint32_t tag[WQ_SLOTS];             /* the landing cycle a slot holds */
+    const c66x_insn *port[WQ_SLOTS][8]; /* by unit: L1 L2 S1 S2 D1 D2 M1 M2 */
+    const c66x_insn *reg[WQ_SLOTS][64];
+    uint64_t conflicts;
+    unsigned logged;
+    uint32_t seen[32][2];
+} wp;
+
+void c66x_check_write_ports(c66x_core *c, int on)
+{
+    (void)c;
+    memset(&wp, 0, sizeof wp);
+    wp.tag[0] = 1;                      /* no slot matches cycle 0 by chance */
+    c66x_wport.on = on;
+    c66x_wport.in = NULL;
+}
+
+uint64_t c66x_write_port_conflicts(const c66x_core *c)
+{
+    (void)c;
+    return wp.conflicts;
+}
+
+static const char *const unit_names[8] = { "L1", "L2", "S1", "S2", "D1", "D2", "M1", "M2" };
+
+static void wport_conflict(c66x_core *c, const c66x_insn *a, const c66x_insn *b,
+                           const char *what, unsigned delay)
+{
+    wp.conflicts++;
+    for (unsigned i = 0; i < wp.logged; i++)
+        if (wp.seen[i][0] == a->addr && wp.seen[i][1] == b->addr)
+            return;
+    if (wp.logged == 32)
+        return;
+    wp.seen[wp.logged][0] = a->addr;
+    wp.seen[wp.logged][1] = b->addr;
+    wp.logged++;
+    fprintf(stderr, "c6x: write conflict, %s: the instructions at 0x%08x and 0x%08x land in the same "
+            "cycle (%u after the packet at 0x%08x)\n", what, a->addr, b->addr, delay + 1, c->exec_pc);
+}
+
+/* A write of the instruction now executing lands delay cycles after E1. */
+void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t load)
+{
+    const c66x_insn *in = c66x_wport.in;
+    if (!in || kind != WK_REG || idx >= 64)
+        return;
+    uint32_t tag = (uint32_t)(c->cycle + c->wq_base + delay);
+    unsigned s = tag & (WQ_SLOTS - 1);
+    if (wp.tag[s] != tag) {
+        wp.tag[s] = tag;
+        memset(wp.port[s], 0, sizeof wp.port[s]);
+        memset(wp.reg[s], 0, sizeof wp.reg[s]);
+    }
+    const c66x_insn *other = wp.reg[s][idx];
+    if (other && other != in) {
+        char what[32];
+        snprintf(what, sizeof what, "two writes to %c%u", idx < 32 ? 'A' : 'B', idx & 31);
+        wport_conflict(c, other, in, what, delay);
+    }
+    wp.reg[s][idx] = in;
+    if (load || in->unit < 0 || in->unit > 7)
+        return;
+    other = wp.port[s][in->unit];
+    if (other && other != in) {
+        char what[32];
+        snprintf(what, sizeof what, "one .%s write port", unit_names[in->unit]);
+        wport_conflict(c, other, in, what, delay);
+    }
+    wp.port[s][in->unit] = in;
+}
+
 static void fw_take(c66x_core *c, uint32_t i, uint32_t pc, uint8_t state)
 {
     struct fw_line *l = &fw.line[i];

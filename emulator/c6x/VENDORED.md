@@ -67,6 +67,13 @@ strict C67x+):
   freeze (`wq_base` back by as many cycles as `cycle` moves on), so only time moves. Compiled code is not
   charged. File state, as for the fetch watch.
 
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_exec.c`, `c66x_mem.c` (write-port conflicts):
+
+- `c66x_check_write_ports(core, on)`: `fop_run` and `exec_insn` note the instruction they run, and `sched`
+  (and the fast forms' immediate result) note each register write's landing cycle; two instructions landing
+  through one unit's port, or into one register, in one cycle are counted and logged. Load data and compiled
+  code are not checked.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

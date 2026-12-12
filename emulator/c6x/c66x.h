@@ -134,6 +134,17 @@ typedef struct c66x_mem_stall_stats {
 } c66x_mem_stall_stats;
 void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out);
 
+/* Local change (cdj2000-emulator, 12.12.2026): write-port conflicts. Each
+ * functional unit writes its side's register file through one port; two
+ * instructions whose results land through one port in the same cycle (a
+ * multi-cycle result and a later single-cycle one, say), or two that land in
+ * one register, are a conflict the silicon does not define. Off by default;
+ * on, each is counted and the first 32 distinct packet pairs are logged on
+ * stderr. Load data (its own path) and the results of compiled code are not
+ * checked. One core per process. */
+void     c66x_check_write_ports(c66x_core *c, int on);
+uint64_t c66x_write_port_conflicts(const c66x_core *c);
+
 /* Busy-wait skipping. The app has no IDLE instruction: its main loop (head
  * 0x80076F00) polls. Declare the head; when one complete head-to-head
  * iteration stored nothing outside [stack_lo, stack_hi), touched no bus

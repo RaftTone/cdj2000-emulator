@@ -63,3 +63,7 @@ def test_c67x_lint(tmp_path):
 
 def test_c66x_memory_wait_states(tmp_path):
     _run_core_stub(tmp_path, 'c66x-mstall')
+
+
+def test_c66x_write_port_conflicts(tmp_path):
+    _run_core_stub(tmp_path, 'c66x-wport')
