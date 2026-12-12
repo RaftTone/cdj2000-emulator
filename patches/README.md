@@ -14,6 +14,7 @@ licence of each.
 | `qemu-sh-tmu-catch-up.patch` | QEMU 11.x, after the TMU reset patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-main-loop-macos-hires.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-usb-hub-high-speed.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-odd-fetch-address-error.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -209,6 +210,23 @@ ported either. A `rts` predictor (guess the PR the TB was translated with) was
 tried and dropped: MAIN's hot `strlen` (`0x04388e48`) and `strncmp`
 (`0x04388500`) are first translated under boot-time callers and mispredicted
 342 M times.
+
+---
+
+## `qemu-sh4-odd-fetch-address-error.patch` — a jump to an odd address
+
+On the SH-4 an instruction fetch from an odd address is an address error: the
+read kind, `EXPEVT` 0x0E0, with the address in `TEA`, taken before anything is
+fetched, so `SPC` is that address too. QEMU never checked: the translator
+fetched the misaligned halfword and ran it, and the exception was whatever
+that halfword did. The mod's crash records showed `EXPEVT` 0x100 (a data
+write address error) where a real deck records 0x0E0. The patch raises 0x0E0
+at the start of the translation block, the only place the PC can be odd,
+with `TEA` set from the PC. `tests/test_qemu_sh4_address_error.py` jumps to
+an odd ROM address with no firmware: without the patch the halfword there,
+0x0900, is an illegal instruction (0x180); with it the handler reads 0x0E0,
+and `TEA` and `SPC` hold the odd address. It is made against a tree with
+the patches above applied (`translate.c` carries the TCG fast paths).
 
 ---
 

@@ -1,0 +1,48 @@
+--- a/target/sh4/helper.h
++++ b/target/sh4/helper.h
+@@ -3,6 +3,7 @@
+ DEF_HELPER_1(raise_slot_illegal_instruction, noreturn, env)
+ DEF_HELPER_1(raise_fpu_disable, noreturn, env)
+ DEF_HELPER_1(raise_slot_fpu_disable, noreturn, env)
++DEF_HELPER_1(raise_iaddr_error, noreturn, env)
+ DEF_HELPER_1(sleep, noreturn, env)
+ DEF_HELPER_2(trapa, noreturn, env, i32)
+ DEF_HELPER_1(exclusive, noreturn, env)
+--- a/target/sh4/op_helper.c
++++ b/target/sh4/op_helper.c
+@@ -85,6 +85,13 @@
+     raise_exception(env, 0x820, 0);
+ }
+ 
++/* An instruction fetch from an odd address: a read address error. */
++void helper_raise_iaddr_error(CPUSH4State *env)
++{
++    env->tea = env->pc;
++    raise_exception(env, 0x0e0, 0);
++}
++
+ void helper_sleep(CPUSH4State *env)
+ {
+     CPUState *cs = env_cpu(env);
+--- a/target/sh4/translate.c
++++ b/target/sh4/translate.c
+@@ -2404,6 +2404,19 @@
+     }
+ #endif
+ 
++    if (unlikely(ctx->base.pc_next & 1)) {
++        /*
++         * Fetching from an odd address is an address error (EXPEVT 0x0e0,
++         * TEA the address), raised before the fetch.  Only a jump makes the
++         * PC odd, so this is the first instruction of its TB.
++         */
++        gen_save_cpu_state(ctx, true);
++        gen_helper_raise_iaddr_error(tcg_env);
++        ctx->base.is_jmp = DISAS_NORETURN;
++        ctx->base.pc_next += 1;
++        return;
++    }
++
+     ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
+     decode_opc(ctx);
+     ctx->base.pc_next += 2;
