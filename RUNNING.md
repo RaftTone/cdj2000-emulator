@@ -1343,6 +1343,38 @@ with `200 press 16.0` (PLAY) in `keys.txt`. `qemu-stderr.log` then shows
 `cdj2000-dsp: control +0x7ba0 command ...` and `position ... (c6727)` lines in
 the model's format.
 
+#### Finding DSP races and timing faults
+
+All off by default; each reports at exit with `CDJ_REPORT=1`.
+
+| variable | does |
+|---|---|
+| `CDJ_C6727_L1P_WATCH=1` or `LO:HI[:PREFETCH]` | logs the first fetch of each 32-byte code line in the range (default `0x10030000:0x1003ffff`, the code MAIN reloads; PREFETCH 4 lines), and every HPI or dMAX store that changes a line already fetched: on the chip the L1P does not snoop, so such a line runs its old words until it is evicted. Eviction is not modelled, so a hit is a candidate, not a proven stale run. |
+| `CDJ_C6727_BREAK=PC[,PC...]` | logs A0..B31, the cycle and the DSP time each time the core reaches an execute packet at PC (up to 8, first 64 hits), and goes on. |
+| `CDJ_HPI_DUMP=DIR` | `iram.bin` and `sdram.bin` at exit (also without `CDJ_REPORT`). `CDJ_HPI_DUMP_SDRAM=MiB` dumps more than the first MiB. |
+| `CDJ_HPI_DUMP_AT=PC` or `SECONDS`, comma-separated | the same dump into DIR (`iram-N.bin`, `sdram-N.bin`) the first time the core reaches PC, or the DSP clock reaches the guest second; the run goes on. |
+| `CDJ_C6727_WPORT=1` | counts two results landing through one unit's write port, or into one register, in the same cycle, and logs the first 32 pairs (the silicon's result is not specified). Load data and compiled code are not checked. |
+| `CDJ_C6727_SDRAM_STALL=READ:WRITE` | wait states per SDRAM access (the C6727 has no data cache): the pipeline freezes, so only time moves. Turns `C66X_JIT` off. |
+| `CDJ_C6727_MCASP_STRICT=1` | the McASP keeps its own clock: a half goes out at its deadline whether or not the core acknowledged the one before (counted as late), COUNT2 of the active count word counts frames down between deadlines, and the core runs in 2000-cycle slices with the dMAX served after each. |
+| `CDJ_C6727_DMAX_MBPS=N` | a software dMAX transfer's completion (TCC, interrupt) comes after its bytes at N MB/s, one transfer at a time per engine; the data is copied at once. |
+| `CDJ_C6727_MHZ=N` | the core clock (default 300). |
+
+A run with the deck's figures, for instance:
+
+```
+--env CDJ_C6727_MCASP_STRICT=1 --env CDJ_C6727_SDRAM_STALL=40:10 --env CDJ_C6727_DMAX_MBPS=150
+```
+
+#### The behavioural DSP model's limits
+
+Without `CDJ_DSP_CORE=c6727` the board runs the behavioural DSP model. It
+answers MAIN's commands, not the DSP program, and is fast; use the real core
+for anything about audio. Known differences from the real core:
+
+- a hot cue pad pressed while paused does not start playback;
+- SEARCH >> with BEAT JUMP OFF leaves the stream looping (`0x01020100`) with
+  the position standing.
+
 ### Media read speed
 
 Both media models hand read data over as fast as the host reads the image
