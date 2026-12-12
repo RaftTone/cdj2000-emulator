@@ -423,6 +423,25 @@ show: `E-7010` is the audio DSP, `E-7020` the USB device, `E-7001` the disc
 drive. One caution per priority survives, so killing the loudest one usually
 reveals another that was pending all along.
 
+### Task stacks at exit (`CDJ_REPORT=1`)
+
+With `CDJ_REPORT=1` the MAIN board ends its log with one line per RTOS task:
+
+```
+cdj2000-main: stack tsk_DJcontInBufFile      base 0x048346c8 size  2048 used  1228 left   820 fill 70  StackCheckArea ok
+```
+
+The tasks come from the application's own task records in SDRAM (entry,
+priority, stack size, stack base, name), found by scanning, so a modified
+MAIN image is covered as the stock is. The RTOS fills each new stack with a
+byte of its own (the task id); `used` is the high-water, from the top of the
+stack down to the deepest word that lost the fill, and `left` what stayed
+intact below it. `StackCheckArea ok` means the string the firmware's own
+stack check compares is still at the bottom; a stack that had one and lost it
+shows nothing there. `used - (no fill)` is a task that never started. The
+high-water is what this run reached: the emulator answers every media request
+at once and in one way, so a deck on a slow stick can go deeper.
+
 ## Speed
 
 The GUI board's simulator interprets Blackfin instructions, and it used to

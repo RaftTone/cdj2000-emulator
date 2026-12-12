@@ -5252,6 +5252,112 @@ static void cdj_sdram_fill(MemoryRegion *sdram, uint64_t size)
     }
 }
 
+/*
+ * CDJ_REPORT=1: at exit, every RTOS task's stack and how deep it went.
+ *
+ * The application in SDRAM holds one static record per task: {attribute, ?,
+ * entry, priority, stack size, stack base, name pointer}.  The RTOS fills a new
+ * task's stack with a byte of its own (the task id), so the lowest word that
+ * lost the fill is the deepest point the task reached in the run.  Some stacks
+ * start with "StackCheckArea", which the firmware's own checker compares.  The
+ * records are found by scanning, so a modified image is covered as the stock.
+ */
+static MemoryRegion *cdj_stack_sdram;
+static Notifier cdj_stack_exit;
+
+/* The NUL-terminated printable name at a P0/P1/P2 pointer, or NULL. */
+static const char *cdj_stack_name(const uint8_t *ram, uint64_t size,
+                                  uint32_t ptr)
+{
+    uint64_t o = (uint64_t)(ptr & 0x1fffffff) - SDRAM_BASE;
+    unsigned n;
+
+    for (n = 0; n <= 40 && o + n < size; n++) {
+        uint8_t c = ram[o + n];
+
+        if (c == 0) {
+            return n >= 2 ? (const char *)ram + o : NULL;
+        }
+        if (c < 32 || c >= 127) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static void cdj_stack_report(Notifier *n, void *data)
+{
+    const uint8_t *ram = memory_region_get_ram_ptr(cdj_stack_sdram);
+    uint64_t size = memory_region_size(cdj_stack_sdram);
+    uint32_t seen[512];
+    unsigned nseen = 0, i;
+    uint64_t at;
+
+    for (at = 0; at + 28 <= size && nseen < ARRAY_SIZE(seen); at += 4) {
+        uint32_t entry = ldl_le_p(ram + at + 8) & 0x1fffffff;
+        uint32_t prio = ldl_le_p(ram + at + 12);
+        uint32_t len = ldl_le_p(ram + at + 16);
+        uint32_t base = ldl_le_p(ram + at + 20) & 0x1fffffff;
+        const char *name;
+        unsigned counts[256] = { 0 };
+        uint32_t fill, w, off, run, used;
+        bool check;
+
+        if (len < 0x100 || len > 0x20000 || (len & 3) || (base & 3) ||
+            prio >= 64 || (entry & 1) ||
+            entry < SDRAM_BASE || entry >= SDRAM_BASE + size ||
+            base < SDRAM_BASE || base + len > SDRAM_BASE + size) {
+            continue;
+        }
+        name = cdj_stack_name(ram, size, ldl_le_p(ram + at + 24));
+        if (!name) {
+            continue;
+        }
+        for (i = 0; i < nseen && seen[i] != base; i++) {
+        }
+        if (i < nseen) {
+            continue;               /* a copy of a record already reported */
+        }
+        seen[nseen++] = base;
+
+        /* The fill: the most common nonzero word of one repeated byte. */
+        for (off = 0; off < len; off += 4) {
+            w = ldl_le_p(ram + base - SDRAM_BASE + off);
+            if (w && w == (w & 0xff) * 0x01010101u) {
+                counts[w & 0xff]++;
+            }
+        }
+        fill = 1;
+        for (w = 2; w < 256; w++) {
+            if (counts[w] > counts[fill]) {
+                fill = w;
+            }
+        }
+        check = !memcmp(ram + base - SDRAM_BASE, "StackCheckArea", 14);
+        if (counts[fill] < 2) {
+            info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                        "used     - (no fill)%s", name, base, len,
+                        check ? "  StackCheckArea ok" : "");
+            continue;
+        }
+        /* Below the fill only the check area and zeros; the run is intact. */
+        for (off = 0; ldl_le_p(ram + base - SDRAM_BASE + off) !=
+                      fill * 0x01010101u; off += 4) {
+        }
+        for (run = off; run < len &&
+             ldl_le_p(ram + base - SDRAM_BASE + run) == fill * 0x01010101u;
+             run += 4) {
+        }
+        used = len - run;
+        info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                    "used %5u left %5u fill %02x%s", name, base, len, used,
+                    run, fill, check ? "  StackCheckArea ok" : "");
+    }
+    if (nseen == 0) {
+        info_report("cdj2000-main: stack: no task records in SDRAM");
+    }
+}
+
 static void cdj2000_main_init(MachineState *machine)
 {
     MemoryRegion *system = get_system_memory();
@@ -5272,6 +5378,9 @@ static void cdj2000_main_init(MachineState *machine)
                            &error_fatal);
     cdj_sdram_fill(sdram, machine->ram_size);
     memory_region_add_subregion(system, SDRAM_BASE, sdram);
+    cdj_stack_sdram = sdram;
+    cdj_stack_exit.notify = cdj_stack_report;
+    cdj_add_exit_report(&cdj_stack_exit);
 
     /*
      * Word-wide device, so the unlock addresses are the usual 0x555/0x2aa and
