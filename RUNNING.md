@@ -1441,12 +1441,29 @@ python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRE
 | `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 1 ms is raised to that | 2000 | 25000 |
 | `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
 | `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
+| `CDJ_USB_NAK` | `EVERY`: one bulk IN token in EVERY on the stick is NAKed; the USB module tries again a frame (1 ms) later, as the hardware does, and that try draws again | | |
+| `CDJ_USB_HALT` | `EVERY`: one CSW in EVERY is answered with a STALL. The driver has to clear the halt (CLEAR_FEATURE ENDPOINT_HALT, then BUF on the pipe); its next IN gets the CSW (BOT 5.3.3). A driver that sends the next CBW instead drops it. Each prints `cdj2000-usb: stress: CSW tag T on pipeN answered STALL t=T` | | |
+| `CDJ_USB_SHORT` | `EVERY`: one READ(10) of two blocks or more in EVERY reaches the stick one block shorter, so the stick pads the last block and its CSW has a residue of 512 (a short read, BOT case Hi > Di). Each prints `... READ(10) block B xN one block short t=T` | | |
+| `CDJ_USB_READ_ERROR` | `EVERY`: one READ(10) in EVERY fails: the stick gets an LBA past its end, pads the data stage and answers CSW status 1; the REQUEST SENSE that follows answers MEDIUM ERROR, UNRECOVERED READ ERROR (03/11/00). Each prints `... READ(10) block B xN fails, sense 03/11/00 t=T` | | |
 
 No preset sets a media read rate: none has been measured on a deck
 (see "Media read speed"), so set `CDJ_SD_READ_BPS` / `CDJ_USB_READ_BPS`
 yourself for a slow medium. A value that does not parse stops the board, as
 for the rates: a stress run that quietly ran without stress reads like a
 clean one.
+
+The four USB faults (`CDJ_USB_NAK`, `_HALT`, `_SHORT`, `_READ_ERROR`) are in
+no preset: each takes the stock driver down an error path rather than only
+slowing it, so a run asks for them by name, e.g.
+`CDJ_USB_NAK=20 CDJ_USB_HALT=200 CDJ_USB_SHORT=500 CDJ_USB_READ_ERROR=2000`.
+`0` or unset is off, and off is the old transport exactly. Each draws from a
+stream of its own (named after the knob). The stick stays QEMU's
+`usb-storage`; the module only changes a CBW on its way out and a sense on its
+way in, so what the stick answers is what a stick with that command would
+answer. With `CDJ_REPORT=1` the run ends with the counts:
+`cdj2000-usb: stress: injected N NAKs on bulk IN, N halts on a CSW (N CSWs
+read after the clear, N dropped), N short reads, N read errors (N senses made
+03/11/00)`.
 
 What the board prints: one line with the level, the seed and every knob in
 effect, presets marked (`cdj2000-stress: heavy, seed 7: CDJ_SD_LATENCY_US=3000

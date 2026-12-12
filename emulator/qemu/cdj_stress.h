@@ -20,6 +20,9 @@
  *   CDJ_C6727_LAG_US=N
  *       the DSP core runs at least N us behind MAIN's clock, so every answer
  *       of its comes that much later (cdj_dsp_host.c);
+ *   CDJ_USB_NAK, CDJ_USB_HALT, CDJ_USB_SHORT, CDJ_USB_READ_ERROR=EVERY
+ *       faults on the stick's bulk-only transport (cdj2000_usbh.c), in no
+ *       preset;
  *
  * and CDJ_STRESS=light|heavy, which sets those and the older pace knobs
  * (CDJ_C6727_SLACK_US) to a preset unless they are set already: an explicit
