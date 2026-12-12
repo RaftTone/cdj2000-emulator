@@ -93,6 +93,10 @@
  *                           transfer's count word counts down per frame, and
  *                           the core runs in slices of 2000 cycles with the
  *                           dMAX served after each
+ *   CDJ_C6727_IRQ_AFTER_BRANCH=1  take an interrupt as soon as no branch is
+ *                           in flight, not five packets after the last one
+ *                           (c66x_irq_after_branch); on by default with
+ *                           CDJ_C6727_DMAX_MBPS, =0 keeps it off
  *   CDJ_C6727_DMAX_MBPS=<n>   a software dMAX transfer (the sector copies)
  *                           completes after its bytes at n MB/s
  */
@@ -794,6 +798,17 @@ const CdjDspWires *cdj_c6727_init(MemoryRegion *sysmem, hwaddr hpi_base)
         s->dmax.bytes_per_us = mbps ? atoi(mbps) : 0;
         if (s->dmax.strict || s->dmax.bytes_per_us) {
             s->host.after_slice = dmax_after_slice;
+        }
+    }
+    {
+        /* The copy-wait loop at 0x80037FC8 must take the completion
+         * interrupt once the copy takes time (c66x_irq_after_branch). */
+        const char *iab = getenv("CDJ_C6727_IRQ_AFTER_BRANCH");
+        bool on = iab && *iab ? strcmp(iab, "0") != 0 : s->dmax.bytes_per_us != 0;
+
+        c66x_irq_after_branch(NULL, on);
+        if (on) {
+            info_report("c6727: interrupts taken as soon as no branch is in flight");
         }
     }
     s->host.ram = host_ram;

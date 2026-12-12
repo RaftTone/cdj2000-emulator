@@ -245,6 +245,14 @@ enum { FAST_BUDGET, FAST_STOP, FAST_HANDOFF };
  * program fetch enabled, and a cached packet with no SPLOOP-family instruction.
  * Each cycle commits its writes first; a cycle that fails a condition is handed
  * back to the general loop already committed (FAST_HANDOFF). */
+int c66x_irq_lenient;
+
+void c66x_irq_after_branch(c66x_core *c, int on)
+{
+    (void)c;
+    c66x_irq_lenient = on;
+}
+
 static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
 {
     for (;;) {
@@ -690,7 +698,7 @@ c66x_stop c66x_step(c66x_core *c, uint64_t budget, uint64_t *executed)
             if (n) {
                 if (c->spl.active)
                     c->st.irq_wait_sploop++;
-                else if (c->nbr || c->branch_block)
+                else if (c->nbr || (c->branch_block && !c66x_irq_lenient))
                     c->st.irq_wait_branch++;
                 else {
                     take_interrupt(c, n, c->spl_irq_pending ? c->spl_irq_ret : c->pc);

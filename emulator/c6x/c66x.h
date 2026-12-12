@@ -134,6 +134,16 @@ typedef struct c66x_mem_stall_stats {
 } c66x_mem_stall_stats;
 void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out);
 
+/* Local change (cdj2000-emulator, 12.12.2026): by default a maskable
+ * interrupt waits until five packets have passed since the last branch
+ * (SPRU732 5.5.2). on = 1 takes it as soon as no branch is in flight
+ * (SPRU733A 5.4.2: "taken as soon as pending branches are completed"). The
+ * CDJ-2000's DSP polls a dMAX copy's completion in a loop whose branches
+ * leave fewer than five free packets between them; on the deck the
+ * completion interrupt does come, so a model where the copy takes time
+ * needs this. One core per process. */
+void c66x_irq_after_branch(c66x_core *c, int on);
+
 /* Local change (cdj2000-emulator, 12.12.2026): write-port conflicts. Each
  * functional unit writes its side's register file through one port; two
  * instructions whose results land through one port in the same cycle (a

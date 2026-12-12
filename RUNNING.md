@@ -1356,7 +1356,8 @@ All off by default; each reports at exit with `CDJ_REPORT=1`.
 | `CDJ_C6727_WPORT=1` | counts two results landing through one unit's write port, or into one register, in the same cycle, and logs the first 32 pairs (the silicon's result is not specified). Load data and compiled code are not checked. |
 | `CDJ_C6727_SDRAM_STALL=READ:WRITE` | wait states per SDRAM access (the C6727 has no data cache): the pipeline freezes, so only time moves. Turns `C66X_JIT` off. |
 | `CDJ_C6727_MCASP_STRICT=1` | the McASP keeps its own clock: a half goes out at its deadline whether or not the core acknowledged the one before (counted as late), COUNT2 of the active count word counts frames down between deadlines, and the core runs in 2000-cycle slices with the dMAX served after each. |
-| `CDJ_C6727_DMAX_MBPS=N` | a software dMAX transfer's completion (TCC, interrupt) comes after its bytes at N MB/s, one transfer at a time per engine; the data is copied at once. |
+| `CDJ_C6727_DMAX_MBPS=N` | a software dMAX transfer's completion (TCC, interrupt) comes after its bytes at N MB/s, one transfer at a time per engine; the data is copied at once. Turns `CDJ_C6727_IRQ_AFTER_BRANCH` on. |
+| `CDJ_C6727_IRQ_AFTER_BRANCH=1` | take an interrupt as soon as no branch is in flight, instead of five packets after the last branch. The stock waits for a sector copy in a loop (0x80037FC8) whose branches never leave five free packets, so under the stricter rule a copy that takes time never completes. `=0` keeps the stricter rule with `CDJ_C6727_DMAX_MBPS`. |
 | `CDJ_C6727_MHZ=N` | the core clock (default 300). |
 
 A run with the deck's figures, for instance:

@@ -198,6 +198,9 @@ void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t
 
 /* Local change (cdj2000-emulator, 12.12.2026): c66x_probe_pc. */
 extern unsigned c66x_nprobes;
+
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_irq_after_branch. */
+extern int c66x_irq_lenient;
 int probe_run(c66x_core *c, uint32_t pc);   /* nonzero: a probe sits at pc */
 
 static inline uint8_t *ram_ptr(c66x_core *c, uint32_t a, unsigned n)

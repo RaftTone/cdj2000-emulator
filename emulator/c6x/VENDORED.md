@@ -79,6 +79,11 @@ strict C67x+):
 - `c66x_probe_pc(core, pc, fn, opaque)` calls fn before the execute packet at pc, which then runs as usual
   (a hook replaces its packet). `fast_cycles` hands that packet to the general loop, which calls the probes.
 
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_step.c` (interrupts after a branch):
+
+- `c66x_irq_after_branch(core, on)`: on, the general loop takes a pending interrupt as soon as no branch is in
+  flight, ignoring `branch_block` (the five packets after a branch). Off by default.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 
