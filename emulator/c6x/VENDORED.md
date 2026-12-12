@@ -60,6 +60,13 @@ strict C67x+):
   it runs what the host wrote at once; on the chip a cached line keeps its old words. The state is a file
   static (one core per process), not a field of the core: the JIT modules are built against its layout.
 
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_exec.c`, `c66x_mem.c`, `c66x_step.c` (memory wait states):
+
+- `c66x_set_mem_stall(core, lo, hi, rd, wr)` charges rd cycles per load and wr per store into [lo, hi]
+  (`MSTALL` in the load / store paths), applied at the next cycle boundary of `fast_cycles` as a pipeline
+  freeze (`wq_base` back by as many cycles as `cycle` moves on), so only time moves. Compiled code is not
+  charged. File state, as for the fetch watch.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

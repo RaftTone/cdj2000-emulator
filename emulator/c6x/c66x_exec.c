@@ -260,6 +260,7 @@ static inline void do_load(c66x_core *c, const c66x_insn *in)
 {
     uint32_t ea = mem_ea(c, &in->op[0]);
     ea = EA_ALIGN(c, in, ea);
+    MSTALL(ea, 0);
     uint64_t val;
     switch (in->sub) {
     case LD_B:  val = (uint32_t)(int8_t)mem_read(c, ea, 1); break;
@@ -277,6 +278,7 @@ static inline void do_store(c66x_core *c, const c66x_insn *in, uint32_t pce1)
     uint64_t val = opval(c, &in->op[0], pce1);
     uint32_t ea = mem_ea(c, &in->op[1]);
     ea = EA_ALIGN(c, in, ea);
+    MSTALL(ea, 1);
     if (in->sub == LD_B) store_defer(c, ea, (uint32_t)val, 1);
     else if (in->sub == LD_H) store_defer(c, ea, (uint32_t)val, 2);
     else if (in->sub == LD_DW) {
@@ -326,6 +328,7 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                     ea = base;
             }
             ea = EA_ALIGN(c, in, ea);
+            MSTALL(ea, 0);
             ramreg *rr = &c->ram[c->last_ram];
             /* mem_read's RAM path, minus the idle tracker when it would act */
             if ((!c->idle_armed || c->isr_depth || c->idle_fx)
@@ -354,6 +357,7 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                     ea = base;
             }
             ea = EA_ALIGN(c, in, ea);
+            MSTALL(ea, 1);
             if (in->mfast & 0x40) {
                 /* stdw: low word at ea, high word at ea + 4 */
                 uint32_t hi = c->reg[op[0].reg_hi];

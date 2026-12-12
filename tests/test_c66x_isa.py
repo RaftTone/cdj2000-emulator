@@ -59,3 +59,7 @@ def test_c67x_lint(tmp_path):
     assert run('--skip', '0x1000F51C:0x1000F520', str(good), '0x1000F510').returncode == 0
     # Against itself as the stock image nothing differs.
     assert run('--stock', str(bad), str(bad), '0x1000F510').returncode == 0
+
+
+def test_c66x_memory_wait_states(tmp_path):
+    _run_core_stub(tmp_path, 'c66x-mstall')

@@ -77,6 +77,29 @@ void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
     fw.opaque = opaque;
 }
 
+struct c66x_mstall c66x_mstall;
+
+void c66x_set_mem_stall(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned rd, unsigned wr)
+{
+    (void)c;
+    memset(&c66x_mstall, 0, sizeof c66x_mstall);
+    if ((rd || wr) && hi >= lo) {
+        c66x_mstall.lo = lo;
+        c66x_mstall.span = hi - lo + 1 ? hi - lo + 1 : UINT32_MAX;
+        c66x_mstall.rd = rd;
+        c66x_mstall.wr = wr;
+    }
+}
+
+void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out)
+{
+    (void)c;
+    out->reads = c66x_mstall.reads;
+    out->writes = c66x_mstall.writes;
+    out->cycles = c66x_mstall.cycles;
+}
+
 static void fw_take(c66x_core *c, uint32_t i, uint32_t pc, uint8_t state)
 {
     struct fw_line *l = &fw.line[i];

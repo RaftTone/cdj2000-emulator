@@ -121,6 +121,19 @@ typedef void (*c66x_fetch_fn)(c66x_core *c, void *opaque, int event,
 void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
                         unsigned prefetch, c66x_fetch_fn fn, void *opaque);
 
+/* Local change (cdj2000-emulator, 12.12.2026): memory wait states. Each load
+ * from [lo, hi] freezes the pipeline for rd cycles, each store for wr (an
+ * LDDW / STDW is one access), as an external memory interface does; the
+ * stall lands at the next cycle boundary, so only time moves, never an
+ * architectural result. rd = wr = 0 turns it off (the default). Compiled
+ * (JIT) code is not charged. One core per process. */
+void c66x_set_mem_stall(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned rd, unsigned wr);
+typedef struct c66x_mem_stall_stats {
+    uint64_t reads, writes, cycles;
+} c66x_mem_stall_stats;
+void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out);
+
 /* Busy-wait skipping. The app has no IDLE instruction: its main loop (head
  * 0x80076F00) polls. Declare the head; when one complete head-to-head
  * iteration stored nothing outside [stack_lo, stack_hi), touched no bus

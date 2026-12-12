@@ -248,6 +248,15 @@ enum { FAST_BUDGET, FAST_STOP, FAST_HANDOFF };
 static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
 {
     for (;;) {
+        if (__builtin_expect(c66x_mstall.pending != 0, 0)) {
+            /* Memory wait states: the pipeline freezes, as for a cross-path
+             * stall, so the writes in flight land as many cycles later. */
+            uint64_t n = c66x_mstall.pending;
+            c66x_mstall.pending = 0;
+            c66x_mstall.cycles += n;
+            c->wq_base -= (unsigned)n;
+            c->cycle += n;
+        }
         if (c->cycle >= end)
             return FAST_BUDGET;
         if (__builtin_expect(c->jit_committed, 0))

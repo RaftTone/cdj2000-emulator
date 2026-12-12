@@ -70,6 +70,19 @@
  *                           the chip such a line runs its old words until it
  *                           is evicted or invalidated. prefetch (default 4):
  *                           lines after a fetched one taken as fetched too
+ *
+ * Timing closer to the chip, each off by default:
+ *   CDJ_C6727_SDRAM_STALL=<read>:<write>  wait states per SDRAM access
+ *                           (c66x_set_mem_stall): the C6727 has no data
+ *                           cache, and each EMIF access holds the CPU
+ *   CDJ_C6727_MCASP_STRICT=1  the McASP transmitters keep their own clock:
+ *                           a half goes out at its deadline refilled or not
+ *                           (late halves counted at exit), COUNT2 of the
+ *                           transfer's count word counts down per frame, and
+ *                           the core runs in slices of 2000 cycles with the
+ *                           dMAX served after each
+ *   CDJ_C6727_DMAX_MBPS=<n>   a software dMAX transfer (the sector copies)
+ *                           completes after its bytes at n MB/s
  */
 
 #define IRAM_BASE       0x10000000u
@@ -127,6 +140,9 @@ typedef struct CdjC6727 {
     Notifier exit;
 
     const char *l1p_writer;     /* who is storing: the HPI unless the dMAX */
+    int64_t anchor_ns;          /* the DSP clock at the last chunk's end ... */
+    uint64_t anchor_cycle;      /* ... and the core's cycle then */
+    bool anchored;
     uint64_t l1p_first, l1p_stale, l1p_stale_pre;
 
     /* The lines the behavioural model prints (cdj2000_dsp_model.c), so the
@@ -318,13 +334,51 @@ static void dmax_after_chunk(void *opaque, int64_t dsp_ns)
 {
     CdjC6727 *s = opaque;
 
+    s->anchor_ns = dsp_ns;
+    s->anchor_cycle = c66x_get_cycle(s->host.core);
+    s->anchored = true;
+    cdj_dmax_tick(&s->dmax, dsp_ns);
     cdj_dmax_audio_run(&s->dmax, dsp_ns);
+}
+
+/* The DSP clock at the core's cycle now, on the core thread. */
+static int64_t dmax_now_ns(void *opaque)
+{
+    CdjC6727 *s = opaque;
+
+    if (!s->anchored) {
+        return s->host.dsp_ns;
+    }
+    return s->anchor_ns + (int64_t)((c66x_get_cycle(s->host.core) -
+                                     s->anchor_cycle) * CDJ_DSP_CHUNK_NS /
+                                    s->host.cycles_per_chunk);
+}
+
+static void dmax_after_slice(void *opaque)
+{
+    CdjC6727 *s = opaque;
+    int64_t now = dmax_now_ns(s);
+
+    cdj_dmax_tick(&s->dmax, now);
+    cdj_dmax_audio_run(&s->dmax, now);
 }
 
 /* A core on the chip's RAM, as the boot leaves it before the first cycle. */
 static void dsp_attach(CdjC6727 *s)
 {
     c66x_bus bus = { s, dsp_bus_read, dsp_bus_write };
+    const char *st = getenv("CDJ_C6727_SDRAM_STALL");
+    unsigned rd = 0, wr = 0;
+    bool stall = st && *st && sscanf(st, "%u:%u", &rd, &wr) == 2 && (rd || wr);
+
+    /* Compiled code is not charged wait states: the interpreter runs all. */
+    if (stall && (getenv("C66X_JIT") || getenv("C66X_JIT_AUTO"))) {
+        warn_report("c6727: CDJ_C6727_SDRAM_STALL turns compiled code "
+                    "(C66X_JIT, C66X_JIT_AUTO) off");
+        g_unsetenv("C66X_JIT");
+        g_unsetenv("C66X_JIT_AUTO");
+    }
+
     c66x_core *core = cdj_dsp_host_core(&s->host, &bus);
 
     if (c66x_record_open(core, getenv("CDJ_C6X_RECORD"))) {
@@ -340,6 +394,13 @@ static void dsp_attach(CdjC6727 *s)
     c66x_map_ram(core, SDRAM_BASE, SDRAM_SIZE, s->sdram);
     c66x_hook_pc(core, CREG9_FUNC, creg9_hook, s);
     l1p_watch(s, core);
+
+    if (stall) {
+        c66x_set_mem_stall(core, SDRAM_BASE, SDRAM_BASE + SDRAM_SIZE - 1, rd, wr);
+        info_report("c6727: SDRAM wait states %u per read, %u per write", rd, wr);
+    } else if (st && *st && strcmp(st, "0")) {
+        warn_report("c6727: CDJ_C6727_SDRAM_STALL=%s: want read:write", st);
+    }
 
     const char *idle = getenv("CDJ_C6727_IDLE");
     unsigned long h = s->idle_head, lo = s->idle_lo, hi = s->idle_hi;
@@ -462,6 +523,16 @@ static void c6727_exit_report(Notifier *n, void *data)
         cdj_dsp_dump_mem(dir, "iram.bin", s->iram, IRAM_SIZE);
         cdj_dsp_dump_mem(dir, "sdram.bin", s->sdram, MiB);
     }
+    if (s->host.core) {
+        c66x_mem_stall_stats ms;
+
+        c66x_get_mem_stall(s->host.core, &ms);
+        if (ms.reads || ms.writes) {
+            info_report("c6727: %" PRIu64 " SDRAM reads, %" PRIu64 " writes, "
+                        "%" PRIu64 " wait cycles", ms.reads, ms.writes,
+                        ms.cycles);
+        }
+    }
     if (getenv("CDJ_C6727_L1P_WATCH")) {
         info_report("c6727.l1p: %" PRIu64 " first fetches, %" PRIu64 " stores "
                     "into fetched code (%" PRIu64 " into prefetched lines)",
@@ -571,8 +642,19 @@ const CdjDspWires *cdj_c6727_init(MemoryRegion *sysmem, hwaddr hpi_base)
     s->dmax.audio_frame = dmax_audio_frame;
     s->dmax.chip = s;
     s->host.after_chunk = dmax_after_chunk;
+    s->dmax.now_ns = dmax_now_ns;
+    {
+        const char *strict = getenv("CDJ_C6727_MCASP_STRICT");
+        const char *mbps = getenv("CDJ_C6727_DMAX_MBPS");
+
+        s->dmax.strict = strict && *strict && strcmp(strict, "0");
+        s->dmax.bytes_per_us = mbps ? atoi(mbps) : 0;
+        if (s->dmax.strict || s->dmax.bytes_per_us) {
+            s->host.after_slice = dmax_after_slice;
+        }
+    }
     s->host.ram = host_ram;
-    s->host.slice_cycles = C6727_SLICE_CYCLES;
+    s->host.slice_cycles = s->dmax.strict ? 2000 : C6727_SLICE_CYCLES;
 
     memory_region_init_io(&s->iomem, NULL, &hpi_ops, s, "c6727.hpi", 0x100000);
     memory_region_add_subregion(sysmem, hpi_base, &s->iomem);

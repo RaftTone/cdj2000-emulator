@@ -114,11 +114,45 @@ static uint32_t *dmax_word(CdjDmax *d, uint32_t addr)
     return NULL;
 }
 
+static bool audio_enabled(CdjDmax *d);
+static uint32_t event_entry(CdjDmax *d, unsigned max, unsigned event);
+
+/* Strict mode: the active count word of a McASP entry as the transmitter
+ * has it now. The half in progress started one period before the next
+ * deadline; COUNT2 (frames left, bits 30..16 with CC 0) counts down per
+ * frame, where the model otherwise moves the whole half at the deadline. */
+static uint32_t audio_live_count(CdjDmax *d, uint32_t addr, uint32_t val)
+{
+    unsigned i;
+
+    if (!d->strict || !d->now_ns || !d->audio_tx_up || !audio_enabled(d)
+        || !d->audio_deadline_ns || (addr >> 24) != 0x61 + MAX_AUDIO) {
+        return val;
+    }
+    for (i = 0; i < ARRAY_SIZE(audio_events); i++) {
+        uint32_t entry = event_entry(d, MAX_AUDIO, audio_events[i]);
+        uint32_t *te = &d->max[MAX_AUDIO][PARAM_WORDS + EV_PTE(entry)];
+
+        if (&te[2] == dmax_word(d, addr) && EV_CC(entry) == 0) {
+            int64_t now = d->now_ns(d->chip), start, frames;
+            uint32_t left;
+
+            cdj_dmax_audio_run(d, now);
+            start = d->audio_deadline_ns - AUDIO_NS_PER_HALF;
+            frames = now > start ? (now - start) * 44100 / 1000000000 : 0;
+            left = te[2] >> 16 & 0x7FFF;
+            left = frames < left ? left - frames : (left ? 1 : 0);
+            return (te[2] & ~(0x7FFFu << 16)) | left << 16;
+        }
+    }
+    return val;
+}
+
 uint32_t cdj_dmax_read(CdjDmax *d, uint32_t addr)
 {
     uint32_t *w = dmax_word(d, addr);
 
-    return w ? *w : 0;
+    return w ? audio_live_count(d, addr, *w) : 0;
 }
 
 /* The core takes the interrupt on the line's rising edge. Its ISR serves
@@ -209,6 +243,7 @@ static bool dmax_sync(CdjDmax *d, unsigned max, unsigned event,
 
         if (s) {
             dmax_store(d, dst, s, size, port, nport, port_cap, &lo, &hi);
+            d->moved += size;
         }
         if (--a0) {
             src += (int16_t)te[3] * size;
@@ -274,12 +309,17 @@ static bool audio_half_done(CdjDmax *d)
     unsigned i, k, n;
 
     /* The core has not served the last half yet: this half waits for it.
-     * On the chip the transmitter would send the stale buffer on time. */
+     * On the chip the transmitter sends the stale buffer on time, as it
+     * does here in strict mode. */
     for (i = 0; i < ARRAY_SIZE(audio_events); i++) {
         uint32_t tcc;
 
         if (*tcc_reg(d, event_entry(d, MAX_AUDIO, audio_events[i]), &tcc) &
             tcc) {
+            if (d->strict) {
+                d->audio_late++;
+                break;
+            }
             d->audio_overruns++;
             return false;
         }
@@ -319,7 +359,10 @@ void cdj_dmax_audio_run(CdjDmax *d, int64_t dsp_ns)
     if (!d->audio_deadline_ns) {
         d->audio_deadline_ns = dsp_ns + AUDIO_NS_PER_HALF;
     }
-    if (dsp_ns >= d->audio_deadline_ns && audio_half_done(d)) {
+    /* Strict: every half due goes out, as the transmitter's clock runs. */
+    for (unsigned n = 0; n < (d->strict ? 64 : 1)
+                         && dsp_ns >= d->audio_deadline_ns && audio_half_done(d);
+         n++) {
         /* The core is stepped in 100 us chunks and a half buffer lasts 362.8 us:
          * counting from dsp_ns would round every period up to 400 us, 40 kHz.
          * A half held back for the core goes out late but its successor
@@ -366,12 +409,55 @@ void cdj_dmax_write(CdjDmax *d, uint32_t addr, uint32_t val)
     *w = val;
 }
 
+void cdj_dmax_tick(CdjDmax *d, int64_t dsp_ns)
+{
+    unsigned i = 0;
+    bool raised = false;
+
+    while (i < d->npending) {
+        if (d->pending[i].due_ns <= dsp_ns) {
+            d->ctl[d->pending[i].reg] |= d->pending[i].bits;
+            d->pending[i] = d->pending[--d->npending];
+            raised = true;
+        } else {
+            i++;
+        }
+    }
+    if (raised) {
+        dmax_update_irq(d);
+    }
+}
+
 static void dmax_event(CdjDmax *d, unsigned event)
 {
+    unsigned max = event_max(d, event);
+    uint32_t before0 = d->ctl[CTL_DTCR0], before1 = d->ctl[CTL_DTCR1];
+
     if (!(d->enabled >> event & 1)) {
         return;
     }
-    dmax_sync(d, event_max(d, event), event, NULL, NULL, 0);
+    d->moved = 0;
+    dmax_sync(d, max, event, NULL, NULL, 0);
+    if (d->bytes_per_us && d->now_ns && d->npending + 2 <= ARRAY_SIZE(d->pending)) {
+        /* The bytes are there now; the completion waits for the engine. */
+        int64_t now = d->now_ns(d->chip);
+        int64_t due = MAX(now, d->busy_until_ns[max])
+                      + (int64_t)(d->moved * 1000 / d->bytes_per_us);
+        uint32_t new0 = d->ctl[CTL_DTCR0] & ~before0;
+        uint32_t new1 = d->ctl[CTL_DTCR1] & ~before1;
+
+        d->busy_until_ns[max] = due;
+        d->sw_transfers++;
+        d->sw_wait_ns += due - now;
+        if (new0) {
+            d->ctl[CTL_DTCR0] &= ~new0;
+            d->pending[d->npending++] = (typeof(d->pending[0])){ due, CTL_DTCR0, new0 };
+        }
+        if (new1) {
+            d->ctl[CTL_DTCR1] &= ~new1;
+            d->pending[d->npending++] = (typeof(d->pending[0])){ due, CTL_DTCR1, new1 };
+        }
+    }
     dmax_update_irq(d);
 }
 
@@ -399,4 +485,15 @@ void cdj_dmax_report(CdjDmax *d)
     info_report("dmax: %" PRIu64 " McASP half buffers sent, %" PRIu64
                 " ticks found the previous interrupt unacknowledged",
                 d->audio_halves, d->audio_overruns);
+    if (d->strict) {
+        info_report("dmax: strict McASP: %" PRIu64 " halves went out late "
+                    "(the core had not acknowledged the one before)",
+                    d->audio_late);
+    }
+    if (d->bytes_per_us) {
+        info_report("dmax: %" PRIu64 " software transfers at %u MB/s, %.1f us "
+                    "to completion on average", d->sw_transfers,
+                    d->bytes_per_us, d->sw_transfers ?
+                    d->sw_wait_ns / 1e3 / d->sw_transfers : 0.0);
+    }
 }
