@@ -7,9 +7,12 @@
  *
  * lo and hi bound the range (lo inclusive, hi exclusive).  Each time the
  * instruction at a mark address runs, the plugin prints
- * "rangecount MARK COUNT" to stderr, where COUNT is the total so far.  The
- * difference between two marks is the cost of the code between them.  At exit
- * it prints "rangecount total COUNT".
+ * "rangecount MARK COUNT ALL" to stderr, where COUNT is the total so far and
+ * ALL every instruction run so far, inside the range or not, to the end of the
+ * mark's translation block.  The difference between two marks is the cost of
+ * the code between them; with the range on the RTOS's spinning idle task,
+ * 1 - dCOUNT/dALL is the CPU load between them.  At exit it prints
+ * "rangecount total COUNT".
  *
  * prof=FILE also counts the instructions per 16-byte block of the range and
  * writes "ADDRESS COUNT" lines to FILE at exit.  A translation block is
@@ -37,6 +40,7 @@ static uint64_t marks[MAX_MARKS];
 static int n_marks;
 static struct qemu_plugin_scoreboard *board;
 static qemu_plugin_u64 count;
+static qemu_plugin_u64 all;
 static uint64_t *prof;          /* one counter per 16-byte block, or NULL */
 static char prof_path[256];
 
@@ -48,13 +52,17 @@ static void on_tb_exec(unsigned int vcpu, void *udata)
 
 static void on_mark(unsigned int vcpu, void *udata)
 {
-    fprintf(stderr, "rangecount %#" PRIx64 " %" PRIu64 "\n",
-            (uint64_t)(uintptr_t)udata, qemu_plugin_u64_sum(count));
+    fprintf(stderr, "rangecount %#" PRIx64 " %" PRIu64 " %" PRIu64 "\n",
+            (uint64_t)(uintptr_t)udata, qemu_plugin_u64_sum(count),
+            qemu_plugin_u64_sum(all));
 }
 
 static void on_tb(struct qemu_plugin_tb *tb, void *userdata)
 {
     size_t n = qemu_plugin_tb_n_insns(tb);
+
+    qemu_plugin_register_vcpu_tb_exec_inline_per_vcpu(
+        tb, QEMU_PLUGIN_INLINE_ADD_U64, all, n);
 
     if (prof != NULL && n > 0 && n < 256) {
         uint64_t pc0 = qemu_plugin_insn_vaddr(qemu_plugin_tb_get_insn(tb, 0))
@@ -163,6 +171,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id,
     }
     board = qemu_plugin_scoreboard_new(sizeof(uint64_t));
     count = qemu_plugin_scoreboard_u64(board);
+    all = qemu_plugin_scoreboard_u64(qemu_plugin_scoreboard_new(sizeof(uint64_t)));
     qemu_plugin_register_vcpu_tb_trans_cb(id, on_tb, NULL);
     qemu_plugin_register_atexit_cb(id, at_exit, NULL);
     return 0;
