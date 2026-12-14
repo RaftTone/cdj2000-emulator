@@ -648,7 +648,9 @@ def main() -> int:
         env = dict(env, CDJ_COSIM=str(PORT + 5),
                    CDJ_COSIM_QUANTUM_US=str(args.cosim_quantum_us))
         print(f"# cosim: one guest time, link on {PORT + 5}, latency "
-              f"{args.cosim_quantum_us} us, MAIN -icount shift={args.cosim_shift}")
+              f"{args.cosim_quantum_us} us, MAIN -icount shift={args.cosim_shift}"
+              + (f", CDJ_ICOUNT_MIPS={env['CDJ_ICOUNT_MIPS']}"
+                 if "CDJ_ICOUNT_MIPS" in env else ""))
     # The fixed names are what RUNNING.md and the notes refer to.  A run on a
     # non-default CDJ_LINK_PORT is a second machine beside the first, and it
     # must not delete or share the first one's logs.

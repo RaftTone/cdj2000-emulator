@@ -14,6 +14,7 @@ licence of each.
 | `qemu-sh-tmu-catch-up.patch` | QEMU 11.x, after the TMU reset patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-main-loop-macos-hires.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-usb-hub-high-speed.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-mips.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -153,6 +154,16 @@ modelled; packets reach the device by address as before, and
 `cdj2000_usbh.c` checks that the split transactions would have named this hub
 and port. The property defaults to off, so every existing command line gets
 the same hub as before.
+
+`qemu-icount-mips.patch` lets `-icount shift=N` take any instruction rate:
+with `CDJ_ICOUNT_MIPS=R` in QEMU's environment an instruction is
+1,000,000 / R ps of guest time (`icount_to_ns`, and `icount_round` for the
+budget to the next timer) instead of 2^N ns, so MAIN can run at the deck's
+rate rather than at 250 or 125 MIPS (RUNNING.md, "SH-4 at deck speed"). Only a
+fixed shift takes it (`shift=auto` adapts the shift itself); a value outside
+1..1,000,000 stops QEMU. Unset, nothing changes.
+`tests/test_qemu_sh4_irq_timer.py` times a counter loop against TMU0: 250.0,
+162.0 and 216.5 million instructions a guest second for unset, 162 and 216.5.
 
 ### What each one costs
 

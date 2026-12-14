@@ -831,6 +831,46 @@ list 22 s, LOAD 26 s, load closed 74 s, PLAY 76 s, REMAIN counting 04:52 -> 04:4
 88 s of guest time (`runs/cosim/scenario-9`). `--manual --show` starts the same
 machine with the deck window and presses nothing.
 
+**SH-4 at deck speed.** Under `--cosim` MAIN's guest time is its instruction
+count: `-icount shift=2` makes every instruction 4 ns, 250 million a guest
+second, whatever the instruction. `CDJ_ICOUNT_MIPS=N` in QEMU's environment
+(`patches/qemu-icount-mips.patch`) makes it N million a guest second instead,
+any N, not only 1000 / 2^shift. Every device keeps its own timing in ns (TMU,
+USB and SD rates, the LINK, the DSP, the GUI link), so code that needs more
+instructions than the deck has meets its deadlines late, as on the deck:
+
+```
+CDJ_ICOUNT_MIPS=216 python -m tools.cdj_main.boot_vm --cosim ...   # nominal deck
+CDJ_ICOUNT_MIPS=162 python -m tools.cdj_main.boot_vm --cosim ...   # slow end: budget checks
+```
+
+The calibration, and why it is a range:
+
+| | value | from |
+|---|---|---|
+| CPU | SH7764, SH-4A core, at most 324 MHz (583 Dhrystone MIPS), 32 KB instruction + 32 KB operand cache, 108 MHz SDRAM bus | Renesas' SH7764 announcement (2007) |
+| peripheral clock | 54 MHz: TMU0's 1 ms tick is TCOR 0x34bb + 1 at P-phi/4 | the firmware, `cdj2000_main.c` |
+| core clock | 324 MHz assumed (6 x P-phi, 3 x the bus). The firmware reads FRQCR (0xffc80000) and never writes it, so the ratio comes from the mode pins and no code shows it | the firmware |
+| caches | on, copy-back: the application invalidates both (CCR 0x808 at 0x04000818) and turns them on (CCR 0x105 at 0x0400086a); code and the kernel heap (0x05792270..) are in cached P0. About one SDRAM pointer literal in ten is a P2 (uncached) address | the firmware |
+| cycles per instruction | 1.0 at best (dual issue, cache-resident code: the Dhrystone figure), 2.0 at worst (misses to the 108 MHz SDRAM, multiply and load latencies) | estimate |
+| **deck rate** | **162 .. 324 M instructions a second, nominal 216** (1.5 cycles an instruction) | 324 MHz / 2.0 .. 1.0 |
+| against the emulator's 250 | 0.77 .. 1.54 x slower, nominal 1.16 x | |
+
+So the default 250 lies inside the range: a CPU budget measured at 250 is
+optimistic by up to 1.54 x, not by 1.5 .. 2.5 x (that figure assumed a 200 MHz
+core). 162 is the setting for a go / no-go check of a CPU-heavy feature. The
+model is one cost for every instruction: no cycle counts per instruction class,
+no cache misses, no extra wait for an uncached P2 or device access. A real
+measurement on a deck (an idle count over a known stretch) would replace the
+range with a number.
+
+**CPU load.** MAIN's idle task spins (on 4.33 in 0x04306100..0x04306aff), so
+the load is the share of instructions outside it, at any rate. The
+`rangecount` plugin (DEVELOPING.md) with `lo=0x04306100,hi=0x04306b00` and a
+`mark` that the work under test passes prints `COUNT ALL` at every pass;
+between two such lines `1 - dCOUNT/dALL` is the load. A profiler that turns
+instructions into ms at 250 M a second has to use N instead.
+
 **Sound: the PCM tap.** `cosim_scenario --audio` records what MAIN streams into
 the DSP (`CDJ_DSP_STREAM_DUMP`) and where the position model says the deck is
 (`CDJ_DSP_TRANSPORT_LOG`, every 10 ms of guest time while it plays), and
