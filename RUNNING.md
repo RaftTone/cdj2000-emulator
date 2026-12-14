@@ -1483,6 +1483,50 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
   on Windows `CDJ_NETSIM` refuses to start. The NXS machine keeps its own
   Ethernet (RTL8201FL) as before.
 
+### A switch's faults on the segment
+
+`tools/cdj_main/link_impair.py` is the `--sync` hub above with a rules file
+(JSON, read again whenever it changes, so it can be edited while the stand
+runs). A frame deck X sent at guest time t reaches each other deck at t plus a
+delay, possibly twice or not at all, as through a busy or slow switch: delay
+and jitter, loss, reordering (a delay longer than the next frame's gap), a
+duplicate, a port that is not forwarding yet. A delay is never negative, so the
+lock-step stays valid.
+
+```sh
+H=runs/link/impair; mkdir -p $H
+cat > $H/rules.json <<'EOF'
+{"rules": [
+   {"from": 40, "to": 46, "src": "A", "port": 50002, "drop": 1.0},
+   {"src": "any", "port": 50001, "delay_ms": [20, 120]},
+   {"dst": "B", "from": 0, "to": 12, "drop": 1.0},
+   {"src": "B", "port": 50002, "dup": 0.5}
+ ]}
+EOF
+python -m tools.cdj_main.link_impair $H --decks 2 --listen unix:$PWD/$H/hub.sock --impair $H/rules.json &
+# then the two decks exactly as above, with --link-hub=sync:unix:$PWD/$H/hub.sock
+```
+
+The example loses deck A's status for six guest seconds, makes every beat
+packet 20..120 ms late (jittered), keeps B's port from forwarding for its first
+12 s, and sends half of B's status packets twice.
+
+- Rule fields, all optional: `from` / `to` (guest seconds of the sender's
+  frame, `to` exclusive), `src` / `dst` (`A`, `B`, `C` by the MAC's last byte
+  02 / 03 / 04, or `any`), `port` (50000..50002), `type` (the Pro DJ Link
+  packet type at 0x0A, e.g. 40 beats, 10 status), `proto` (`tcp` / `udp`),
+  `sport` / `dport` (any IPv4 TCP or UDP frame's own ports, so the dbserver and
+  NFS replies from port 2049 can be hit too), `min_len` (frame length from, to
+  leave a TCP stream's empty ACKs alone), `drop` (probability), `dup`
+  (probability of one extra copy, `extra_ms` later, default 7), `delay_ms`
+  (`[min, max]` uniform, or one number), `name` (for the counters).
+- Every matching rule applies in order; a drop ends it. `--seed` fixes the
+  draws. The counters per rule go to `impair.json` and `summary.json`; a
+  rules file that does not parse leaves the last good rules in force and
+  writes `rules-error` to `events.jsonl`.
+- Tests: `tests/test_link_impair.py` (the rules, a reload, two decks on a real
+  socket); no emulator needed.
+
 ### Two NXS decks on one Pro DJ Link
 
 The NXS board's EtherC and RTL8201FL take the same segment as the CDJ-2000's:
