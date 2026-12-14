@@ -63,4 +63,24 @@ void cdj_usbh_init(MemoryRegion *system, qemu_irq irq,
 bool cdj_usbh_dma_start(hwaddr offset, bool to_fifo, hwaddr memory,
                         uint32_t nr_bytes, unsigned channel);
 
+/*
+ * Board side (cdj2000_main.c), for CDJ_USB_XFER_LOG: the guest code behind
+ * the CPU access being served.  `task` is the RTOS task whose stack holds
+ * r15 ("-" for none: an interrupt stack, no application yet, or no CPU
+ * access at all), `pc` the accessing instruction, `pr` the return register,
+ * `sp` r15, and `calls` the saved return addresses found on the stack from
+ * r15 to the top of the task's stack (2 KB without a task), nearest first:
+ * words that point just after a JSR, BSR or BSRF, and a stale one in an
+ * unused slot can slip in.  Past 8, the 3 nearest and the 5 outermost are
+ * kept and `skipped` counts the ones between.
+ */
+typedef struct CdjCaller {
+    char task[41];
+    uint32_t pc, pr, sp;
+    uint32_t calls[8];
+    unsigned ncalls, skipped;
+} CdjCaller;
+
+void cdj_main_caller(CdjCaller *c);
+
 #endif

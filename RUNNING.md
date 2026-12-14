@@ -1378,6 +1378,7 @@ exactly:
 | `CDJ_SD_READ_BPS=N` | the card's read rate, bytes per second of guest time. Each 512-byte block reaches the SDHI buffer 512/N s after the command, or after the previous block was drained (never sooner than the model's own 20 us, so N above 25 600 000 changes nothing). Writes are not limited. `boot_vm --sd-read-bps N` sets it. |
 | `CDJ_USB_READ_BPS=N` | the stick's read rate: each bulk IN packet the stick answers is held size/N s before it lands in the pipe's buffer, and the pipe reads busy meanwhile. The 13-byte CSW is held too, as it is on the wire; control transfers on the DCP are not. `boot_vm --usb-read-bps N` sets it. |
 | `CDJ_READ_LOG=1` | one line per burst of reads on either medium, a burst ending after 50 ms of guest time without data: `cdj2000-sd: reads t=12.380224..16.337157 (3.957 s): 3739136 bytes, 794 commands, 3.593 s added by the rate`. Commands are CMD17/CMD18 on the card and READ(10) on the stick (INQUIRY and the like count bytes, not commands). `=2` also prints every read command with its block address and guest time, `cdj2000-sd: read CMD18 block 0x513796 x8 t=25.212202`; walking the image's FAT for those addresses names the file. |
+| `CDJ_USB_XFER_LOG=1` | one line per mass-storage command on the stick, from its CBW on the wire to its CSW in the buffer, with the RTOS task and the code that issued it, and a line per task at exit; see "Who reads the stick" below. |
 
 A value that is not a plain decimal number stops the board (`CDJ_SD_READ_BPS:
 not a number of bytes per second: 2M`): a typo that quietly meant "no limit"
@@ -1433,6 +1434,50 @@ The card's mount moves the scenario's later steps by 4 s (library at 16 s
 instead of 12 s); the stick is mounted during boot, before the GUI asks, so
 there the steps move by about 1 s. With no rate set, the stock scenario's step
 times are the same as before the change (12, 16, 19, 21, 25, 25, 27, 39 s).
+
+### Who reads the stick (`CDJ_USB_XFER_LOG=1`)
+
+`CDJ_USB_XFER_LOG=1` prints one line per mass-storage command on the USB
+host, and a table per task when the machine exits:
+
+```
+cdj2000-usb: xfer t=37.136920..37.143877   6.957 ms rate   6.848 ms READ(10) lba 0x198e6 x8 4096 B status 0 task PlayerTASK sp 04fdee08 pc 0412d90c pr 0412dabe calls 0412e532,0412be28,0412f806,..04286892,04250cf0,0437bc38,04c06fa4,0428981e
+cdj2000-usb: xfer task RdMngExeUSB_TASK           2613 commands   13480960 B busy   22.255 s rate   21.837 s
+cdj2000-usb: xfer task PlayerTASK                  143 commands     499712 B busy    0.854 s rate    0.836 s
+```
+
+- `t=` is the guest time the CBW went on the wire and the time its CSW reached
+  the pipe's buffer; the next figure is that span, `rate` the part
+  `CDJ_USB_READ_BPS` added (0 without a rate).
+- The op is the SCSI command; READ(10) and WRITE(10) give the first block and
+  the block count, so a walk of the image's FAT names the file. The bytes are
+  the CBW's length less the CSW's residue; `status` is the CSW's (1: check
+  condition, e.g. the unit attention after a reset).
+- `task` is the RTOS task whose stack holds r15 when the CPU writes the CBW
+  into the FIFO. The stacks come from the application's task records in SDRAM,
+  as for the stack report (`CDJ_REPORT=1`); `-` is no task: an interrupt stack,
+  the loader, or no CPU at all (qtest). `pc` is the instruction that wrote the
+  CBW's first word, `pr` the return register, `sp` r15, and `calls` the words
+  from r15 to the top of the task's stack (2 KB without a task) that point
+  just after a JSR, BSR or BSRF: the 3 nearest (the USB and file-system
+  layers), `..` when some were left out, and the 5 outermost (the code that
+  asked for the read). It is a stack scan, not an unwinder, so a stale return
+  address in an unused slot can slip in.
+- The task table adds up the commands, bytes, span and rate time of each task.
+  One command is on the wire at a time (bulk-only), so the spans of all tasks
+  add up to the time the stick was busy.
+- Most reads of stock 4.33 are made by `RdMngExeUSB_TASK`, the read manager:
+  the file API posts a request to its mailbox and waits, so for those the
+  requester is not on the stack; the file (from the LBA) and the time tell it.
+  Code that calls the file system itself (`TotalCnt_MainTASK`, `PlayerTASK`)
+  shows up under its own name. Pages are read again whenever asked for: in
+  one run with a slow stick `PlayerTASK` read one 4 KB page of
+  `export.pdb` 37 times in 6 s, and the same pages by two other tasks.
+- The model's own cost per command is about 0.1 ms on top of the rate (a 4 KB
+  READ(10) at `CDJ_USB_READ_BPS=600000` takes 6.95 ms, 6.85 ms of it the
+  rate's), so the stick's time is the rate's, as set: the port is high speed
+  (service manual RRV3999, block diagram: "USB Full/High Speed I/F"; the
+  driver sets HSE and QEMU's stick enumerates at high speed).
 
 ### Two CDJ-2000 decks on one Pro DJ Link
 

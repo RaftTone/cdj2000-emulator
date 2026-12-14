@@ -28,11 +28,14 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "target/sh4/cpu.h"
+#include "hw/core/cpu.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/tb-flush.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -5265,6 +5268,11 @@ static void cdj_sdram_fill(MemoryRegion *sdram, uint64_t size)
 static MemoryRegion *cdj_stack_sdram;
 static Notifier cdj_stack_exit;
 
+typedef struct CdjTask {
+    uint32_t base, len;             /* the stack, physical */
+    char name[41];
+} CdjTask;
+
 /* The NUL-terminated printable name at a P0/P1/P2 pointer, or NULL. */
 static const char *cdj_stack_name(const uint8_t *ram, uint64_t size,
                                   uint32_t ptr)
@@ -5285,23 +5293,19 @@ static const char *cdj_stack_name(const uint8_t *ram, uint64_t size,
     return NULL;
 }
 
-static void cdj_stack_report(Notifier *n, void *data)
+/* The task records in SDRAM, each stack once; how many were found. */
+static unsigned cdj_task_scan(const uint8_t *ram, uint64_t size,
+                              CdjTask *out, unsigned max)
 {
-    const uint8_t *ram = memory_region_get_ram_ptr(cdj_stack_sdram);
-    uint64_t size = memory_region_size(cdj_stack_sdram);
-    uint32_t seen[512];
-    unsigned nseen = 0, i;
+    unsigned n = 0, i;
     uint64_t at;
 
-    for (at = 0; at + 28 <= size && nseen < ARRAY_SIZE(seen); at += 4) {
+    for (at = 0; at + 28 <= size && n < max; at += 4) {
         uint32_t entry = ldl_le_p(ram + at + 8) & 0x1fffffff;
         uint32_t prio = ldl_le_p(ram + at + 12);
         uint32_t len = ldl_le_p(ram + at + 16);
         uint32_t base = ldl_le_p(ram + at + 20) & 0x1fffffff;
         const char *name;
-        unsigned counts[256] = { 0 };
-        uint32_t fill, w, off, run, used;
-        bool check;
 
         if (len < 0x100 || len > 0x20000 || (len & 3) || (base & 3) ||
             prio >= 64 || (entry & 1) ||
@@ -5313,12 +5317,32 @@ static void cdj_stack_report(Notifier *n, void *data)
         if (!name) {
             continue;
         }
-        for (i = 0; i < nseen && seen[i] != base; i++) {
+        for (i = 0; i < n && out[i].base != base; i++) {
         }
-        if (i < nseen) {
-            continue;               /* a copy of a record already reported */
+        if (i < n) {
+            continue;               /* a copy of a record already found */
         }
-        seen[nseen++] = base;
+        out[n].base = base;
+        out[n].len = len;
+        pstrcpy(out[n].name, sizeof(out[n].name), name);
+        n++;
+    }
+    return n;
+}
+
+static void cdj_stack_report(Notifier *n, void *data)
+{
+    const uint8_t *ram = memory_region_get_ram_ptr(cdj_stack_sdram);
+    uint64_t size = memory_region_size(cdj_stack_sdram);
+    static CdjTask task[512];
+    unsigned ntask = cdj_task_scan(ram, size, task, ARRAY_SIZE(task)), t;
+
+    for (t = 0; t < ntask; t++) {
+        const char *name = task[t].name;
+        uint32_t base = task[t].base, len = task[t].len;
+        unsigned counts[256] = { 0 };
+        uint32_t fill, w, off, run, used;
+        bool check;
 
         /* The fill: the most common nonzero word of one repeated byte. */
         for (off = 0; off < len; off += 4) {
@@ -5353,8 +5377,102 @@ static void cdj_stack_report(Notifier *n, void *data)
                     "used %5u left %5u fill %02x%s", name, base, len, used,
                     run, fill, check ? "  StackCheckArea ok" : "");
     }
-    if (nseen == 0) {
+    if (ntask == 0) {
         info_report("cdj2000-main: stack: no task records in SDRAM");
+    }
+}
+
+/*
+ * The task whose stack holds `sp`, NULL if none (an interrupt stack, or no
+ * application yet).  The records are scanned again on a miss, at most once a
+ * guest second, so a task started later is found.
+ */
+static const CdjTask *cdj_task_of(uint32_t sp)
+{
+    static CdjTask task[512];
+    static unsigned ntask;
+    static int64_t scanned = -NANOSECONDS_PER_SECOND;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned pass, i;
+
+    sp &= 0x1fffffff;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < ntask; i++) {
+            if (sp > task[i].base && sp <= task[i].base + task[i].len) {
+                return &task[i];
+            }
+        }
+        if (pass || !cdj_stack_sdram || now - scanned < NANOSECONDS_PER_SECOND) {
+            break;
+        }
+        scanned = now;
+        ntask = cdj_task_scan(memory_region_get_ram_ptr(cdj_stack_sdram),
+                              memory_region_size(cdj_stack_sdram), task,
+                              ARRAY_SIZE(task));
+    }
+    return NULL;
+}
+
+/* An SH-4 call ends 4 bytes before its return address: JSR, BSR or BSRF. */
+static bool cdj_is_return_address(CPUState *cs, uint32_t ra)
+{
+    uint8_t b[2];
+    uint16_t op;
+
+    if ((ra & 1) || ra < 4 || cpu_memory_rw_debug(cs, ra - 4, b, 2, false)) {
+        return false;
+    }
+    op = lduw_le_p(b);
+    return (op & 0xf0ff) == 0x400b || (op & 0xf000) == 0xb000 ||
+           (op & 0xf0ff) == 0x0003;
+}
+
+void cdj_main_caller(CdjCaller *c)
+{
+    CPUState *cs = current_cpu;
+    CPUSH4State *env;
+    uint64_t data[8] = { 0 };
+    const CdjTask *t;
+    uint32_t sp, top, w;
+    uint8_t b[4];
+
+    memset(c, 0, sizeof(*c));
+    pstrcpy(c->task, sizeof(c->task), "-");
+    if (!cs) {
+        return;                     /* not a CPU access: qtest, a DMA */
+    }
+    env = &SUPERH_CPU(cs)->env;
+    if (cpu_unwind_state_data(cs, cs->mem_io_pc, data)) {
+        c->pc = data[0];
+    }
+    c->pr = env->pr;
+    sp = env->gregs[15];
+    c->sp = sp;
+    t = cdj_task_of(sp);
+    top = sp + 2048;
+    if (t) {
+        pstrcpy(c->task, sizeof(c->task), t->name);
+        top = sp + (t->base + t->len - (sp & 0x1fffffff));
+    }
+    /*
+     * Saved return addresses on the stack, PR apart: the 3 nearest (the
+     * driver) and the 5 outermost (the code that asked for the read).
+     */
+    for (; sp < top; sp += 4) {
+        if (cpu_memory_rw_debug(cs, sp, b, 4, false)) {
+            break;
+        }
+        w = ldl_le_p(b);
+        if (w == c->pr || (c->ncalls && w == c->calls[c->ncalls - 1]) ||
+            !cdj_is_return_address(cs, w)) {
+            continue;
+        }
+        if (c->ncalls == ARRAY_SIZE(c->calls)) {
+            memmove(c->calls + 3, c->calls + 4, 4 * sizeof(c->calls[0]));
+            c->ncalls--;
+            c->skipped++;
+        }
+        c->calls[c->ncalls++] = w;
     }
 }
 
