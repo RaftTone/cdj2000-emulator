@@ -1527,6 +1527,28 @@ packet 20..120 ms late (jittered), keeps B's port from forwarding for its first
 - Tests: `tests/test_link_impair.py` (the rules, a reload, two decks on a real
   socket); no emulator needed.
 
+**A deck switched off.** `{"off": "A"}` (optionally with `from` / `to`, no
+other fields) is deck A powered off as the rest of the segment sees it: the
+link of its switch port is down. Nothing A sends gets onto the wire, so its
+keep-alives, status and beats stop, in `link.pcap` too; nothing reaches A, so
+no ARP request for its IP is answered and no TCP or NFS request to it gets a
+reply or a reset. Frames addressed to A still reach the other decks, as a
+switch that has flushed A's MAC floods them. `events.jsonl` gets `port-down`
+(and `port-up` when `to` passes) with the guest time of A's first frame lost,
+which is the moment to measure the others' reaction from. A's emulator runs on
+and stays in the lock-step, so the hub never stalls and `to` can bring the port
+up again (a replug, not a cold boot).
+
+```sh
+echo '{"rules": []}' > $H/rules.json          # start, load A's track on B over LINK, play
+echo '{"rules": [{"off": "A"}]}' > $H/rules.json    # A off from its next frame
+grep port-down $H/events.jsonl
+```
+
+For a power cut with a cold boot afterwards, end the deck's process instead.
+`{"off": "B", "to": 12}` is the link-down form of a late port (both directions
+blocked); `{"dst": "B", "to": 12, "drop": 1.0}` blocks only what goes to B.
+
 ### Two NXS decks on one Pro DJ Link
 
 The NXS board's EtherC and RTL8201FL take the same segment as the CDJ-2000's:

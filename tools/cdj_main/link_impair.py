@@ -1,4 +1,4 @@
-"""A --sync Pro DJ Link hub with a switch's faults: delay and jitter, loss, reordering, duplicates, a late port.
+"""A --sync Pro DJ Link hub with a switch's faults: delay and jitter, loss, reordering, duplicates, a late port, a deck off.
 
     python -m tools.cdj_main.link_impair DIR --listen unix:DIR/hub.sock --impair RULES.json [--decks 2]
 
@@ -21,6 +21,13 @@ type (the packet type byte at 0x0a), proto ("tcp" / "udp"), sport / dport (any I
 own ports), min_len (frame length from), drop (probability), dup (probability of one extra copy,
 extra_ms later, default 7), delay_ms ([min, max] uniform, or one number). Every matching rule applies in
 order; a drop ends it. DIR gets what link_hub writes and the rule counters in impair.json.
+
+{"off": "A"} (from / to as above, nothing else) is deck A switched off as the segment sees it: its port's
+link is down, so nothing it sends gets onto the wire (not into link.pcap either: its keep-alives, status
+and beats stop there) and nothing reaches it (no ARP answer for its IP, no reply to anything). Frames
+addressed to it still reach the other decks, as a switch that has flushed A's MAC floods them. Its
+emulator runs on and stays in the lock-step, so `to` can bring the port up again. events.jsonl gets
+"port-down" / "port-up" with the guest time of A's first frame lost / passed.
 """
 # SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -57,6 +64,7 @@ class ImpairHub(LH.SyncHub):
         self.rules: list[dict] = []
         self.rng = random.Random(seed)
         self.counts: dict[str, int] = {}
+        self.down: set[str] = set()         # stations whose port is down ("off"), for the port-down / port-up events
         self.load_rules()
 
     def load_rules(self) -> None:
@@ -82,6 +90,12 @@ class ImpairHub(LH.SyncHub):
         k = f"{rule['name']}:{what}"
         self.counts[k] = self.counts.get(k, 0) + 1
 
+    def off_rule(self, station: str, t: int) -> dict | None:
+        """The "off" rule that has STATION's port down at guest time T, else None."""
+        sec = t / 1e9
+        return next((r for r in self.rules if r.get("off") == station
+                     and not ("from" in r and sec < r["from"]) and not ("to" in r and sec >= r["to"])), None)
+
     def plan(self, src: str, dst: str, t: int, frame: bytes) -> list[int]:
         """Delivery stamps (ns) of FRAME, sent by SRC at guest time T, for deck DST; [] = lost."""
         u = LH.udp(frame)
@@ -90,7 +104,13 @@ class ImpairHub(LH.SyncHub):
         p4 = l4(frame)
         sec = t / 1e9
         stamps = [t]
+        dead = self.off_rule(src, t) or self.off_rule(dst, t)
+        if dead is not None:
+            self.count(dead, "drop")
+            return []
         for r in self.rules:
+            if "off" in r:
+                continue
             if ("from" in r and sec < r["from"]) or ("to" in r and sec >= r["to"]):
                 continue
             if r.get("src", "any") not in ("any", src) or r.get("dst", "any") not in ("any", dst):
@@ -121,8 +141,15 @@ class ImpairHub(LH.SyncHub):
         client["t"] = max(client["t"], t)
         client["promise"] = max(client["promise"], t)
         client["rx"] += 1
+        src = client["station"] = STATIONS.get(payload[11], "?")     # also while its port is down: frames to it are dropped
+        dead = self.off_rule(src, t)
+        if (dead is not None) != (src in self.down):
+            self.down ^= {src}
+            self.event("port-down" if dead else "port-up", station=src, guest_s=round(t / 1e9, 6))
+        if dead is not None:
+            self.count(dead, "drop")
+            return
         self.record(payload, f"deck{client['id']}", guest_ns=t)
-        src = STATIONS.get(payload[11], "?")
         for other in list(self.clients):
             if other is not conn:
                 for stamp in self.plan(src, self.deck_of(other), t, payload):
@@ -135,11 +162,8 @@ class ImpairHub(LH.SyncHub):
 
     def deck_of(self, conn) -> str:
         """A, B or C by the MAC the deck has been seen to send from ("?" before its first frame)."""
-        client = self.clients.get(conn)
-        for mac, sender in self.senders.items():
-            if client and sender["origin"] == f"deck{client['id']}":
-                return STATIONS.get(int(mac.split(":")[-1], 16), "?")
-        return "?"
+        # shortcut: a deck is named by its first frame, so an "off" deck gets what is sent before that (its boot, NIC not up yet)
+        return self.clients.get(conn, {}).get("station", "?")
 
     def summary(self) -> dict:
         s = super().summary()

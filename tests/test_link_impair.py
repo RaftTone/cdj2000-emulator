@@ -158,3 +158,77 @@ def test_two_decks_on_the_segment(workdir):
         hub.close()
     (t, _), = [(t, p) for k, t, p in got if k == LH.SYNC_FRAME and p[6:12] == MAC_A]
     assert t == 32_000_000 and summary["impair"] == {"beats:delay": 1}
+
+
+# ---- a deck switched off: its port's link down ------------------------------------------------------
+
+def test_off_drops_everything_to_and_from_the_deck_and_nothing_else(workdir):
+    hub = hub_with(workdir, [{"name": "a-off", "off": "A", "from": 10, "to": 20},
+                             {"src": "B", "delay_ms": 1}])
+    try:
+        bt = prodj(MAC_A, 50001, 0x28)
+        arp = MAC_B + b"\xff" * 6 + b"\x08\x06" + b"\0" * 28                   # B asking for A's IP: nobody answers
+        assert hub.plan("A", "B", 10_000_000_000, bt) == [] and hub.plan("B", "A", 15_000_000_000, arp) == []
+        assert hub.plan("B", "C", 15_000_000_000, arp) == [15_001_000_000]     # flooded to the other ports, other rules apply
+        assert hub.plan("A", "B", 9_999_000_000, bt) == [9_999_000_000] and hub.plan("A", "B", 20_000_000_000, bt) == [20_000_000_000]
+        assert hub.counts == {"a-off:drop": 2, "r1:delay": 1}
+    finally:
+        hub.close()
+
+
+def test_a_deck_switched_off_on_the_segment(workdir):
+    hub = hub_with(workdir, [{"name": "a-off", "off": "A", "from": 1}])
+    a, b = connect(workdir), None
+    try:
+        hub.poll(0.05)
+        b = connect(workdir)
+        hub.poll(0.05)
+        for deck in (a, b):
+            send(deck, LH.SYNC_HELLO, 0)
+        send(a, LH.SYNC_FRAME, 500_000_000, prodj(MAC_A, 50000, 0x06))          # before the cut: B hears A
+        send(b, LH.SYNC_FRAME, 600_000_000, prodj(MAC_B, 50000, 0x06))          # ... and A hears B
+        first_b = read_msgs(hub, b, lambda ms: any(k == LH.SYNC_FRAME for k, _, _ in ms))
+        first_a = read_msgs(hub, a, lambda ms: any(k == LH.SYNC_FRAME for k, _, _ in ms))
+        for t in (1_200_000_000, 1_400_000_000):                               # after it: nothing either way
+            send(a, LH.SYNC_FRAME, t, prodj(MAC_A, 50002, 0x0A))
+            send(b, LH.SYNC_FRAME, t + 1, prodj(MAC_B, 50002, 0x0A))
+        send(b, LH.SYNC_TIME, 0, struct.pack("<Q", 3_000_000_000))
+        send(a, LH.SYNC_TIME, 0, struct.pack("<Q", 3_000_000_000))
+        later_b = read_msgs(hub, b, lambda ms: any(k == LH.SYNC_TIME and t >= 3_000_000_000 for k, t, _ in ms))
+        later_a = read_msgs(hub, a, lambda ms: any(k == LH.SYNC_TIME and t >= 3_000_000_000 for k, t, _ in ms))
+    finally:
+        for deck in (a, b):
+            if deck:
+                deck.close()
+        summary = hub.summary()
+        hub.close()
+    frames = lambda ms: [p[6:12] for k, _, p in ms if k == LH.SYNC_FRAME]
+    assert frames(first_b) == [MAC_A] and frames(first_a) == [MAC_B]
+    assert frames(later_b) == [] and frames(later_a) == []                    # the lock-step runs on past the cut
+    events = [json.loads(line) for line in (workdir / "events.jsonl").read_text().splitlines()]
+    assert [(e.get("station"), e.get("guest_s")) for e in events if e.get("event") == "port-down"] == [("A", 1.2)]
+    assert summary["impair"] == {"a-off:drop": 4}                             # two frames each way
+    stamps = [round(ts, 1) for ts, fr in LH.read_pcap(workdir / "link.pcap") if fr[6:12] == MAC_A]
+    assert stamps == [0.5]                                                    # the capture shows A's keep-alive stop
+
+
+def test_a_deck_off_from_its_first_frame_is_still_known_as_the_destination(workdir):
+    hub = hub_with(workdir, [{"off": "B", "to": 12}])
+    a, b = connect(workdir), None
+    try:
+        hub.poll(0.05)
+        b = connect(workdir)
+        hub.poll(0.05)
+        for deck in (a, b):
+            send(deck, LH.SYNC_HELLO, 0)
+        send(b, LH.SYNC_FRAME, 1_000, prodj(MAC_B, 50000, 0x06))               # never recorded, but names B
+        read_msgs(hub, a, lambda ms: "B" in {c.get("station") for c in hub.clients.values()})
+        send(a, LH.SYNC_FRAME, 2_000, prodj(MAC_A, 50000, 0x06))
+        send(a, LH.SYNC_TIME, 0, struct.pack("<Q", 1_000_000_000))
+        got = read_msgs(hub, b, lambda ms: any(k == LH.SYNC_TIME and t >= 1_000_000_000 for k, t, _ in ms))
+    finally:
+        for deck in (a, b):
+            if deck:
+                deck.close()
+        hub.close()
+    assert not any(k == LH.SYNC_FRAME for k, _, _ in got)
