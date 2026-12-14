@@ -451,11 +451,11 @@ static void dmax_event(CdjDmax *d, unsigned event)
         d->sw_wait_ns += due - now;
         if (new0) {
             d->ctl[CTL_DTCR0] &= ~new0;
-            d->pending[d->npending++] = (typeof(d->pending[0])){ due, CTL_DTCR0, new0 };
+            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, CTL_DTCR0, new0 };
         }
         if (new1) {
             d->ctl[CTL_DTCR1] &= ~new1;
-            d->pending[d->npending++] = (typeof(d->pending[0])){ due, CTL_DTCR1, new1 };
+            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, CTL_DTCR1, new1 };
         }
     }
     dmax_update_irq(d);
