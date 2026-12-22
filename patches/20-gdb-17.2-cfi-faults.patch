@@ -1,0 +1,302 @@
+--- a/sim/common/dv-cfi.c
++++ b/sim/common/dv-cfi.c
+@@ -174,6 +174,13 @@
+   unsigned long cdj_resource_reads;
+   unsigned amd_unlock_step;
+   bool amd_erase_setup;
++
++  /* The operation the AMD part is busy with (BFIN_CFI_* below).  The array
++     holds the result from the start; until ends_at reads give the status.  */
++  bool busy, toggle;
++  int64_t ends_at;
++  unsigned char dq7;
++  int fails;
+ };
+ 
+ /* Helpful strings which are used with HW_TRACE.  */
+@@ -183,9 +190,10 @@
+   "WRITE_BUFFER", "WRITE_BUFFER_CONFIRM",
+ };
+ 
+-/* Erase the block specified by the offset into the given CFI flash.  */
+-static void
+-cfi_erase_block (struct hw *me, struct cfi *cfi, unsigned offset)
++/* Fill the block specified by the offset into the given CFI flash (0xff: it
++   is erased) and return its size.  */
++static unsigned
++cfi_erase_block (struct hw *me, struct cfi *cfi, unsigned offset, int value)
+ {
+   unsigned i;
+   struct cfi_erase_region *region;
+@@ -193,7 +201,7 @@
+   /* If no erase regions, then we can only do whole chip erase.  */
+   /* XXX: Is this within spec ?  Or must there always be at least one ?  */
+   if (!cfi->query.num_erase_regions)
+-    memset (cfi->data, 0xff, cfi->dev_size);
++    memset (cfi->data, value, cfi->dev_size);
+ 
+   for (i = 0; i < cfi->query.num_erase_regions; ++i)
+     {
+@@ -205,9 +213,10 @@
+       /* XXX: Does spec require the erase addr to be erase block aligned ?
+ 	      Maybe this is check is overly cautious ...  */
+       offset &= ~(region->size - 1);
+-      memset (cfi->data + offset, 0xff, region->size);
+-      break;
++      memset (cfi->data + offset, value, region->size);
++      return region->size;
+     }
++  return cfi->dev_size;
+ }
+ 
+ /* Depending on the bus width, addresses might be bit shifted.  This
+@@ -266,7 +275,7 @@
+     case CFI_STATE_ERASE:
+       if (value == INTEL_CMD_ERASE_CONFIRM)
+ 	{
+-	  cfi_erase_block (me, cfi, offset);
++	  cfi_erase_block (me, cfi, offset, 0xff);
+ 	  cfi->status &= ~(INTEL_SR_PS | INTEL_SR_ES);
+ 	}
+       else
+@@ -349,11 +358,133 @@
+ {
+   CFI_CMDSET_INTEL, cmdset_intel_setup, cmdset_intel_write, cmdset_intel_read,
+ };
++
++/* A NOR part that takes its time, or fails.  All off by default:
++     BFIN_CFI_ERASE_MS=<ms>, BFIN_CFI_PROGRAM_US=<us>
++       a sector erase / a program takes that long; reads give the status
++       (DQ7 inverted, DQ6 toggling, DQ3 in an erase), commands are ignored
++     BFIN_CFI_ERASE_FAIL=hang|dq5, BFIN_CFI_PROGRAM_FAIL=hang|dq5
++       it never ends, or ends with DQ5 and waits for a reset command; the
++       sector is left at 0 (programmed, not erased), the word as it was
++     BFIN_CFI_CUT=erase:<offset>|program:<offset>
++       the power goes when that sector's erase or that program begins: the
++       sector is left at 0 or the word half programmed, the run ends and
++       BFIN_CFI_DUMP writes the part for the next cold boot
++   Time is the 400 MHz core clock, as everywhere in this board.
++   shortcut: one fault for the whole part and one cut point; give them a
++   range, as MAIN's flash has, when a run needs a single bad sector.  */
++static struct
++{
++  int64_t erase_ticks, program_ticks;
++  int erase_fail, program_fail;		/* 0, 'h'ang or 'd'q5 */
++  int cut;				/* 0, 'e'rase or 'p'rogram */
++  unsigned cut_at;
++} cfi_faults;
+ 
++static unsigned long
++cfi_fault_number (const char *name, const char *text)
++{
++  char *end;
++  unsigned long value = strtoul (text, &end, 0);
++
++  if (end == text || *end || *text == '-')
++    {
++      fprintf (stderr, "%s=%s: not a number\n", name, text);
++      exit (1);
++    }
++  return value;
++}
++
++static int
++cfi_fault_kind (const char *name)
++{
++  const char *text = getenv (name);
++
++  if (!text)
++    return 0;
++  if (strcmp (text, "hang") && strcmp (text, "dq5"))
++    {
++      fprintf (stderr, "%s=%s: hang or dq5\n", name, text);
++      exit (1);
++    }
++  return *text;
++}
++
++static void
++cfi_faults_init (void)
++{
++  const char *text;
++
++  text = getenv ("BFIN_CFI_ERASE_MS");
++  if (text)
++    cfi_faults.erase_ticks
++      = 400000 * (int64_t) cfi_fault_number ("BFIN_CFI_ERASE_MS", text);
++  text = getenv ("BFIN_CFI_PROGRAM_US");
++  if (text)
++    cfi_faults.program_ticks
++      = 400 * (int64_t) cfi_fault_number ("BFIN_CFI_PROGRAM_US", text);
++  cfi_faults.erase_fail = cfi_fault_kind ("BFIN_CFI_ERASE_FAIL");
++  cfi_faults.program_fail = cfi_fault_kind ("BFIN_CFI_PROGRAM_FAIL");
++  text = getenv ("BFIN_CFI_CUT");
++  if (text)
++    {
++      const char *at = strchr (text, ':');
++
++      if (!at || (strncmp (text, "erase:", 6) && strncmp (text, "program:", 8)))
++	{
++	  fprintf (stderr, "BFIN_CFI_CUT=%s: erase:<offset> or"
++		   " program:<offset>\n", text);
++	  exit (1);
++	}
++      cfi_faults.cut_at = cfi_fault_number ("BFIN_CFI_CUT", at + 1);
++      cfi_faults.cut = *text;
++    }
++}
++
++/* The part starts an operation that ends in TICKS, or fails.  */
++static void
++cfi_busy (struct hw *me, struct cfi *cfi, int64_t ticks, int fails,
++	  unsigned char dq7)
++{
++  if (!ticks && !fails)
++    return;
++  cfi->busy = true;
++  cfi->ends_at = hw_event_queue_time (me) + ticks;
++  cfi->fails = fails;
++  cfi->dq7 = dq7;
++}
++
++/* The status byte while the part is busy, or -1 when it reads as an array.  */
++static int
++cfi_busy_status (struct hw *me, struct cfi *cfi)
++{
++  bool late;
++
++  if (!cfi->busy)
++    return -1;
++  late = hw_event_queue_time (me) >= cfi->ends_at;
++  if (late && !cfi->fails)
++    {
++      cfi->busy = false;
++      return -1;
++    }
++  return (cfi->dq7
++	  | (late && cfi->fails == 'd' ? 0x20 : 0)
++	  | (cfi->state == CFI_STATE_ERASE ? 0x08 : 0));
++}
++
++static void
++cfi_power_cut (unsigned offset)
++{
++  fprintf (stderr, "cfi: POWER CUT at %#x\n", offset);
++  exit (0);				/* atexit writes BFIN_CFI_DUMP */
++}
++
+ /* Minimal AMD/Fujitsu standard command set.  This covers the unlock/program
+-   and unlock/erase sequences used by the CDJ-2000 settings store.  Operations
+-   complete immediately in simulated time, so subsequent DQ polling observes
+-   the programmed data rather than an Intel-style status register.  */
++   and unlock/erase sequences used by the CDJ-2000 settings store.  Without
++   the switches above operations complete immediately in simulated time, so
++   subsequent DQ polling observes the programmed data rather than an
++   Intel-style status register.  */
+ static bool
+ cmdset_amd_write (struct hw *me, struct cfi *cfi, const void *source,
+ 		  unsigned offset, unsigned value, unsigned nr_bytes)
+@@ -387,8 +518,17 @@
+     {
+       if (value == AMD_CMD_ERASE_SECTOR)
+ 	{
+-	  cfi_erase_block (me, cfi, offset);
+ 	  cfi_amd_erases++;
++	  if (cfi_faults.cut == 'e' || cfi_faults.erase_fail)
++	    {
++	      unsigned size = cfi_erase_block (me, cfi, offset, 0);
++
++	      if (cfi_faults.cut == 'e'
++		  && cfi_faults.cut_at - (offset & ~(size - 1)) < size)
++		cfi_power_cut (offset);
++	    }
++	  if (!cfi_faults.erase_fail)
++	    cfi_erase_block (me, cfi, offset, 0xff);
+ 	}
+       else if (value == AMD_CMD_ERASE_CHIP
+ 	       && shifted_offset == AMD_ADDR_UNLOCK_FIRST)
+@@ -400,6 +540,9 @@
+ 	return false;
+       cfi->amd_erase_setup = false;
+       cfi->state = CFI_STATE_READ;
++      cfi_busy (me, cfi, cfi_faults.erase_ticks, cfi_faults.erase_fail, 0);
++      if (cfi->busy)
++	cfi->state = CFI_STATE_ERASE;
+       return true;
+     }
+ 
+@@ -475,6 +618,20 @@
+       return nr_bytes;
+     }
+ 
++  if (cfi_busy_status (me, cfi) >= 0)
++    {
++      /* Only a reset after DQ5 is heard.  */
++      if (cfi->fails == 'd' && ssource[0] == CFI_CMD_RESET
++	  && hw_event_queue_time (me) >= cfi->ends_at)
++	{
++	  cfi->busy = false;
++	  cfi->state = CFI_STATE_READ;
++	}
++      return nr_bytes;
++    }
++  if (cfi->state == CFI_STATE_ERASE && cfi->cmdset->id == CFI_CMDSET_AMD)
++    cfi->state = CFI_STATE_READ;	/* the timed erase has ended */
++
+   if (cfi->state == CFI_STATE_WRITE)
+     {
+       /* NOR flash can only go from 1 to 0.  */
+@@ -482,11 +639,22 @@
+ 
+       HW_TRACE ((me, "program %#x length %u", offset, nr_bytes));
+ 
+-      for (i = 0; i < nr_bytes; ++i)
+-	cfi->data[offset + i] &= ssource[i];
++      if (cfi_faults.cut == 'p' && cfi_faults.cut_at - offset < nr_bytes)
++	{
++	  /* Every other bit got there.  */
++	  for (i = 0; i < nr_bytes; ++i)
++	    cfi->data[offset + i] &= ssource[i] | 0x55;
++	  cfi_power_cut (offset);
++	}
++      if (!cfi_faults.program_fail)
++	for (i = 0; i < nr_bytes; ++i)
++	  cfi->data[offset + i] &= ssource[i];
+ 
+       cfi->state = (cfi->cmdset->id == CFI_CMDSET_AMD
+ 		    ? CFI_STATE_READ : CFI_STATE_STATUS);
++      if (cfi->cmdset->id == CFI_CMDSET_AMD)
++	cfi_busy (me, cfi, cfi_faults.program_ticks, cfi_faults.program_fail,
++		  ~ssource[0] & 0x80);
+ 
+       return nr_bytes;
+     }
+@@ -566,6 +734,20 @@
+   HW_TRACE ((me, "%s read 0x%08lx length %u",
+ 	     state_names[cfi->state], (unsigned long) addr, nr_bytes));
+ 
++  if (cfi->busy)
++    {
++      int status = cfi_busy_status (me, cfi);
++
++      if (status >= 0)
++	{
++	  cfi->toggle = !cfi->toggle;
++	  memset (dest, 0, nr_bytes);
++	  *sdest = status ^ (cfi->toggle ? 0x40 : 0);
++	  return nr_bytes;
++	}
++      cfi->state = CFI_STATE_READ;
++    }
++
+   switch (cfi->state)
+     {
+     case CFI_STATE_READ:
+@@ -963,6 +1145,7 @@
+   set_hw_delete (me, cfi_delete_callback);
+ 
+   attach_cfi_regs (me, cfi);
++  cfi_faults_init ();
+ 
+   /* Initialize the CFI.  */
+   cfi->state = CFI_STATE_READ;
