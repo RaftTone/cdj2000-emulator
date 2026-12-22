@@ -52,6 +52,7 @@
 #include "system/reset.h"
 #include "system/system.h"
 #include "chardev/char-fe.h"
+#include "exec/icount.h"
 
 #include "cdj2000_ata.h"
 #include "cdj2000_cosim.h"
@@ -64,6 +65,7 @@
 static bool cdj_nxs_profile;
 #include "cdj2000_input.h"
 #include "cdj2000_media_rate.h"
+#include "cdj_stress.h"
 #include "cdj2000_usb.h"
 #include "cdj2000_usbh.h"
 
@@ -4102,7 +4104,8 @@ struct CdjSdhiState {
  * the previous block was drained -- the SDHI has the one buffer, and the card
  * waits while it is full.  Never shorter than SDHI_XFER_NS, so a rate above
  * 512 bytes per 20 us (25.6 MB/s) changes nothing, and without a rate this is
- * the old delay exactly.  Writes are not limited.
+ * the old delay exactly.  Writes are not limited.  Stress mode's latency
+ * and stall for the command (cdj2000_media_rate.h) come on top, once.
  */
 static int64_t cdj_sdhi_block_ns(CdjSdhiState *s)
 {
@@ -4115,6 +4118,12 @@ static int64_t cdj_sdhi_block_ns(CdjSdhiState *s)
         if (rated > ns) {
             s->block_added_ns = rated - ns;
             ns = rated;
+        }
+        if (s->rate.stress) {
+            int64_t extra = cdj_media_stress_ns(&s->rate);
+
+            s->block_added_ns += extra;
+            ns += extra;
         }
     }
     return ns;
@@ -4241,7 +4250,7 @@ static void cdj_sdhi_command(CdjSdhiState *s, uint16_t cmd)
         s->multi = (cmd & SDHI_CMD_MULTI) != 0;
         s->blocks_left = s->multi && s->seccnt ? s->seccnt : 1;
         s->writing = (cmd & SDHI_CMD_READ) == 0;
-        if (!s->writing && s->rate.log) {
+        if (!s->writing && (s->rate.log || s->rate.stress)) {
             char what[16];
 
             /* Bit 6 is the firmware's own "application command" mark. */
@@ -5301,6 +5310,160 @@ static void cdj_sdram_fill(MemoryRegion *sdram, uint64_t size)
     }
 }
 
+/*
+ * CDJ_STRESS=light|heavy and CDJ_STRESS_SEED (cdj_stress.h).  Runs before any
+ * device reads its environment, so a preset reaches each of them exactly as
+ * if it had been set; a knob that is set is left alone.  A typo stops the
+ * board: a stress run that quietly ran without stress reads like a clean one.
+ */
+static void cdj_stress_setup(void)
+{
+    static const char *const names[] = { "off", "light", "heavy" };
+    const char *spec = getenv("CDJ_STRESS");
+    const char *seed = getenv("CDJ_STRESS_SEED");
+    int level = cdj_stress_level(spec);
+    g_autoptr(GString) line = g_string_new(NULL);
+    const char *knob;
+    unsigned i;
+
+    if (level < 0) {
+        error_report("cdj2000: CDJ_STRESS: not off, light or heavy: %s", spec);
+        exit(1);
+    }
+    if (seed && *seed && !cdj_stress_u64(seed, &cdj_stress_seed)) {
+        error_report("cdj2000: CDJ_STRESS_SEED: not a decimal number: %s",
+                     seed);
+        exit(1);
+    }
+    if (!level) {
+        return;
+    }
+    for (i = 0; (knob = cdj_stress_knob(i)); i++) {
+        const char *set = getenv(knob);
+        const char *preset = cdj_stress_preset(level, knob);
+
+        if (set && *set) {
+            g_string_append_printf(line, " %s=%s", knob, set);
+        } else if (preset) {
+            g_setenv(knob, preset, TRUE);
+            g_string_append_printf(line, " %s=%s (preset)", knob, preset);
+        }
+    }
+    fprintf(stderr, "cdj2000-stress: %s, seed %" PRIu64 ":%s\n", names[level],
+            cdj_stress_seed, line->str);
+}
+
+/*
+ * CDJ_MAIN_STALL=EVERY_US:MAX_US -- MAIN loses the CPU now and then.
+ *
+ * Under -icount MAIN gets the same nanoseconds for every instruction, with
+ * no cache miss, no bus wait and no DMA taking the bus, so its tasks and
+ * interrupt handlers keep a timing a loaded deck does not.  Every 1..2*EVERY
+ * us of guest time this moves the virtual clock 1..MAX us ahead with no
+ * instruction executed: the RTOS tick, the DSP, the media and the GUI link
+ * go on, and MAIN finds their interrupts pending and its tasks late, as
+ * after a stretch of the CPU stalled.  It is the step QEMU itself takes when
+ * an idle vCPU under "-icount sleep=off" skips to its next timer
+ * (patches/qemu-icount-advance.patch), so guest time stays monotonic and
+ * timers fire in order.  A delayed tick interrupt alone was the other
+ * candidate; it leaves every task's CPU budget untouched, which is the part
+ * a busy bus takes away.  Without -icount the virtual clock is the host's
+ * and already jitters with the host; the setting is ignored with a warning.
+ * Draws come from the "main" stream of CDJ_STRESS_SEED, so the same seed
+ * stalls at the same guest times.  A summary goes to stderr every 10 s.
+ *
+ * A stall waits, in steps of 10 us, until MAIN could take an interrupt of
+ * the highest level (SR.BL clear and IMASK below 15).  A deck loses time
+ * there too, to interrupts and to the bus, but it does not stretch a
+ * section the firmware runs fully masked by milliseconds: that section is
+ * a few instructions on the real CPU, and a stall inside it made a state
+ * the hardware cannot reach (an exception handler or a critical section
+ * lasting a millisecond).  CDJ_MAIN_STALL=EVERY_US:MAX_US:any stalls
+ * anywhere, as the first version did.
+ */
+typedef struct CdjMainStall {
+    QEMUTimer *timer;
+    CdjStressRng rng;
+    uint64_t every_ns, max_ns;
+    uint64_t count, deferred;
+    int64_t stolen_ns, report_ns;
+    bool anywhere;
+    CPUSH4State *env;
+} CdjMainStall;
+
+#define MAIN_STALL_RETRY_NS 10000
+
+static void cdj_main_stall_tick(void *opaque)
+{
+    CdjMainStall *m = opaque;
+    int64_t ns, now;
+
+    if (!m->anywhere && ((m->env->sr >> SR_BL & 1)
+                         || (m->env->sr & 0xf0) == 0xf0)) {
+        m->deferred++;
+        timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                            + MAIN_STALL_RETRY_NS);
+        return;
+    }
+    ns = cdj_stress_range(&m->rng, 1, m->max_ns);
+    icount_advance(ns);
+    m->count++;
+    m->stolen_ns += ns;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now >= m->report_ns) {
+        fprintf(stderr, "cdj2000-stress: main t=%.3f: %" PRIu64 " stalls, "
+                "%.3f s of %.3f stalled, %" PRIu64 " deferred while masked\n",
+                now / 1e9, m->count, m->stolen_ns / 1e9, now / 1e9,
+                m->deferred);
+        m->report_ns = now + 10 * NANOSECONDS_PER_SECOND;
+    }
+    timer_mod(m->timer, now + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
+}
+
+static void cdj_main_stall_init(SuperHCPU *cpu)
+{
+    const char *env = getenv("CDJ_MAIN_STALL");
+    g_autofree char *spec = g_strdup(env ? env : "");
+    size_t len = strlen(spec);
+    bool anywhere = len > 4 && !strcmp(spec + len - 4, ":any");
+    uint64_t every_us, max_us;
+    CdjMainStall *m;
+
+    if (!*spec) {
+        return;
+    }
+    if (anywhere) {
+        spec[len - 4] = '\0';
+    }
+    if (!cdj_stress_pair(spec, &every_us, &max_us)) {
+        error_report("cdj2000: CDJ_MAIN_STALL: not EVERY_US:MAX_US[:any]: %s",
+                     env);
+        exit(1);
+    }
+    if (!every_us || !max_us) {
+        return;
+    }
+    if (!icount_enabled()) {
+        warn_report("cdj2000: CDJ_MAIN_STALL needs -icount (boot_vm --cosim); "
+                    "ignored");
+        return;
+    }
+    m = g_new0(CdjMainStall, 1);
+    m->every_ns = every_us * 1000;
+    m->max_ns = max_us * 1000;
+    m->anywhere = anywhere;
+    m->env = &cpu->env;
+    cdj_stress_rng_init(&m->rng, cdj_stress_seed, "main");
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_main_stall_tick, m);
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                        + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
+    fprintf(stderr, "cdj2000-stress: main stalls 1..%" PRIu64 " us every "
+            "1..%" PRIu64 " us of guest time, %s (CDJ_MAIN_STALL, seed %"
+            PRIu64 ")\n", max_us, 2 * every_us,
+            anywhere ? "anywhere" : "never while fully masked",
+            cdj_stress_seed);
+}
+
 static void cdj2000_main_init(MachineState *machine)
 {
     MemoryRegion *system = get_system_memory();
@@ -5314,8 +5477,10 @@ static void cdj2000_main_init(MachineState *machine)
 #endif
     ssize_t loaded;
 
+    cdj_stress_setup();
     cdj_nxs_profile = !strcmp(object_get_typename(OBJECT(machine)), MACHINE_TYPE_NAME("cdj2000nxs-main"));
     cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
+    cdj_main_stall_init(cpu);
 
     memory_region_init_ram(sdram, NULL, "cdj2000.sdram", machine->ram_size,
                            &error_fatal);

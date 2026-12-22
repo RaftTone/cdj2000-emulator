@@ -1264,6 +1264,8 @@ The board itself takes a long list of its own, all read with `getenv` in
 `emulator/qemu/`: `CDJ_INPUT_PORT`, `CDJ_PANEL_KEYS`, `CDJ_SD_INSERT`,
 `CDJ_SD_READ_BPS`, `CDJ_USB_READ_BPS` and `CDJ_READ_LOG` (the media's read
 rate in guest time and a log of the reads; "Media read speed" below),
+`CDJ_STRESS`, `CDJ_STRESS_SEED` and the knobs it presets (media latency and
+stalls, MAIN stalls, DSP lag; "Stress mode" below),
 `CDJ_DSP_ABSENT`, `CDJ_USB_ABSENT`, `CDJ_ATAPI_ABSENT`, `CDJ_BUS_TRACE`,
 `CDJ_USBH_TRACE` (the USB host module: registers, packets, DMA),
 `CDJ_PANEL_SCIF_TRACE`, `CDJ_DMAC_TRACE`, `CDJ_WATCH` (writes to a word, with
@@ -1537,6 +1539,102 @@ The card's mount moves the scenario's later steps by 4 s (library at 16 s
 instead of 12 s); the stick is mounted during boot, before the GUI asks, so
 there the steps move by about 1 s. With no rate set, the stock scenario's step
 times are the same as before the change (12, 16, 19, 21, 25, 25, 27, 39 s).
+
+### Stress mode (`CDJ_STRESS`)
+
+The emulator is kinder than a deck: its media answer a read command at once,
+MAIN under `-icount` takes the same nanoseconds for every instruction with
+nothing else on its bus, and the DSP keeps whatever pace the host gives it. A
+race the firmware loses on a deck now and then is never lost here. Stress mode
+puts that unkindness back, reproducibly. Everything is off by default, and off
+costs nothing: no timer, no draw, the old timing exactly.
+
+```
+CDJ_STRESS=heavy CDJ_STRESS_SEED=7 python -m tools.cdj_main.boot_vm --cosim ...
+python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRESS_SEED=3
+```
+
+| variable | does | light | heavy |
+|---|---|---|---|
+| `CDJ_STRESS` | `off` (or unset), `light` or `heavy`: sets each knob below that is not set to the level's preset. A knob that is set wins, `0` included, so `CDJ_STRESS=heavy CDJ_MAIN_STALL=0:0` is heavy without MAIN stalls | | |
+| `CDJ_STRESS_SEED` | decimal seed of every draw, default 1. Each user draws from its own stream (`sd`, `usb`, `main`), so more reads on the stick do not move the card's draws or MAIN's stalls | | |
+| `CDJ_SD_LATENCY_US`, `CDJ_USB_LATENCY_US` | each read command (CMD17/CMD18, READ(10)) waits a further 0..N us, uniform, before its first data reaches the driver; on top of `CDJ_*_READ_BPS` | 1000 | 3000 |
+| `CDJ_SD_STALL`, `CDJ_USB_STALL` | `EVERY:MS`: one read command in EVERY, on average, waits a further 1..MS ms: the pause of a worn card or a stick's garbage collection. Each stall prints a line: `cdj2000-usb: stress: read READ(10) block B xN stalled MS ms t=T` | 200:20 | 50:150 |
+| `CDJ_MAIN_STALL` | `EVERY_US:MAX_US[:any]`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. A stall waits until MAIN could take an interrupt of the highest level (SR.BL clear, IMASK below 15); `:any` stalls anywhere. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
+| `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 0.1 ms (one chunk) is raised to that | 2000 | 25000 |
+| `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
+| `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
+| `CDJ_USB_NAK` | `EVERY`: one bulk IN token in EVERY on the stick is NAKed; the USB module tries again a frame (1 ms) later, as the hardware does, and that try draws again | | |
+| `CDJ_USB_HALT` | `EVERY`: one CSW in EVERY is answered with a STALL. The driver has to clear the halt (CLEAR_FEATURE ENDPOINT_HALT, then BUF on the pipe); its next IN gets the CSW (BOT 5.3.3). A driver that sends the next CBW instead drops it. Each prints `cdj2000-usb: stress: CSW tag T on pipeN answered STALL t=T` | | |
+| `CDJ_USB_SHORT` | `EVERY`: one READ(10) of two blocks or more in EVERY reaches the stick one block shorter, so the stick pads the last block and its CSW has a residue of 512 (a short read, BOT case Hi > Di). Each prints `... READ(10) block B xN one block short t=T` | | |
+| `CDJ_USB_READ_ERROR` | `EVERY`: one READ(10) in EVERY fails: the stick gets an LBA past its end, pads the data stage and answers CSW status 1; the REQUEST SENSE that follows answers MEDIUM ERROR, UNRECOVERED READ ERROR (03/11/00). Each prints `... READ(10) block B xN fails, sense 03/11/00 t=T` | | |
+
+No preset sets a media read rate: none has been measured on a deck
+(see "Media read speed"), so set `CDJ_SD_READ_BPS` / `CDJ_USB_READ_BPS`
+yourself for a slow medium. A value that does not parse stops the board, as
+for the rates: a stress run that quietly ran without stress reads like a
+clean one. (The two older switches in the table, `CDJ_C6727_SLACK_US` and
+`CDJ_LINK_TX_US`, are not checked: a typo there reads as 0.)
+
+The four USB faults (`CDJ_USB_NAK`, `_HALT`, `_SHORT`, `_READ_ERROR`) are in
+no preset: each takes the stock driver down an error path rather than only
+slowing it, so a run asks for them by name, e.g.
+`CDJ_USB_NAK=20 CDJ_USB_HALT=200 CDJ_USB_SHORT=500 CDJ_USB_READ_ERROR=2000`.
+`0` or unset is off, and off is the old transport exactly. Each draws from a
+stream of its own (named after the knob). The stick stays QEMU's
+`usb-storage`; the module only changes a CBW on its way out and a sense on its
+way in, so what the stick answers is what a stick with that command would
+answer. With `CDJ_REPORT=1` the run ends with the counts:
+`cdj2000-usb: stress: injected N NAKs on bulk IN, N halts on a CSW (N CSWs
+read after the clear, N dropped), N short reads, N read errors (N senses made
+03/11/00)`.
+
+What the board prints: one line with the level, the seed and every knob in
+effect, presets marked (`cdj2000-stress: heavy, seed 7: CDJ_SD_LATENCY_US=3000
+(preset) ... CDJ_C6727_SLACK_US=30000 ...`, the slack here set by hand), a line per medium with what its
+reads get, a line for MAIN's stalls and every 10 s of guest time a summary
+(`cdj2000-stress: main t=T: N stalls, S s of T stalled`), the DSP lag in the core's own line, and the stall count at the end
+of each `CDJ_READ_LOG` burst.
+
+How the MAIN stall works, and why this one. Under `-icount` the virtual clock
+is the instruction count times 2^shift plus a bias; QEMU raises the bias
+itself when an idle vCPU under `sleep=off` skips to its next timer. A stall
+raises it the same way while the vCPU is between two slices
+(`patches/qemu-icount-advance.patch` exports that step as
+`icount_advance()`), so guest time stays monotonic and every timer still
+fires in order, the ones that fell due in the stall right after it. To the
+firmware the CPU was away: the RTOS tick, the DSP, the media and the GUI link
+went on, their interrupts are pending, every task is late. That is what a
+deck's cache misses, SDRAM waits and DMA on the bus do to it. Delaying the
+tick interrupt alone was the other candidate; it leaves every task's CPU
+budget as it was. A stall never lands where MAIN runs fully masked
+(SR.BL set or IMASK 15): on the deck such a section is a few instructions,
+and stretching it by a millisecond makes a state the hardware cannot reach,
+an exception handler or a critical section that lasts a millisecond.
+`:any` keeps the old behaviour for comparison. Changing `-icount` shift on the fly would slow MAIN
+smoothly, but only in factors of two, and needs the same kind of patch.
+
+Reproducibility. With the same seed and binaries the injection is the same
+for the same guest behaviour: MAIN's stalls land at the same guest times, and
+the n-th read command of a medium gets the same latency and stall. The run as
+a whole is not bit-exact: the GUI simulator and the DSP thread keep their own
+pace against the host, as they do without stress. So a failure found with a
+seed is worth re-running with the same seed a few times, and then with
+neighbouring seeds.
+
+First use, 22.11.2026 (stock MAIN 4.33 and GUI 4.20, two clones of the
+`aconcert` card as stick and SD card, 31 LOADs and source switches in
+300 guest seconds, `cosim_scenario` with the DSP model, 22 runs). MAIN
+stopped in its fatal-exception loop (an address error in a heap walk) in 6
+of them, always at a source switch or the LOAD after one: 4 of 5 with
+`CDJ_STRESS=heavy` and the MAIN stall allowed anywhere (`:any`), 1 of 4 with
+the stall kept out of masked sections, 1 of 7 with media stress alone
+(`CDJ_MAIN_STALL=0:0`), 0 of 4 with MAIN stalls alone and 0 of 1 without
+stress. So the media part is enough to make it; the stall that may land
+inside a masked section makes it far more frequent, which is why stalls are
+now kept out of such sections by default. The crash itself is the
+firmware's to explain: a block on the free list of the export-database
+heap has its two header words overwritten.
 
 ### Two CDJ-2000 decks on one Pro DJ Link
 

@@ -103,6 +103,8 @@ static void real_hint(void *opaque, bool high)
     ++hints_direct;
 }
 
+static volatile bool probe_bql_free = true, probe_ticks;     /* false: bql_probe is at work */
+
 /* The real execute_dsp's threaded exits, with a core that tears a two-word
  * mailbox across packets and checks it never passes its pacing limit. */
 static void execute_dsp(NxsHpi *s, unsigned quota)
@@ -111,6 +113,8 @@ static void execute_dsp(NxsHpi *s, unsigned quota)
     assert(pthread_equal(pthread_self(), dsp_tid));
     assert(pthread_mutex_trylock(&t->lock) != 0);   /* held by us */
     assert(quota > 0);
+    /* MAIN waits for this chunk: hold it until the probe has had the BQL, however late the host runs that thread. */
+    while (t->main_target && !qatomic_read(&probe_bql_free)) sched_yield();
     uint64_t limit = MAX(dsp_thread_packets_at(qemu_clock_get_ns(0) + t->quantum_ns),
                          t->main_target);
     for (unsigned steps = 0; steps < quota; ++steps) {
@@ -128,7 +132,6 @@ static void execute_dsp(NxsHpi *s, unsigned quota)
     assert(s->cpu.packets <= limit);
 }
 
-static volatile bool probe_bql_free, probe_ticks;
 static void *bql_probe(void *arg)
 {
     (void)arg;
@@ -175,6 +178,7 @@ int main(void)
     main_lock();
     assert(!t->main_waits);            /* 100000 >= 0 + 50000 */
     main_unlock();
+    qatomic_set(&probe_bql_free, false);
     pthread_t probe;
     pthread_create(&probe, NULL, bql_probe, NULL);
     main_lock();
@@ -312,6 +316,6 @@ def test_dsp_thread_handoff(tmp_path):
     binary = tmp_path / 'dsp_thread'
     subprocess.run([cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wno-unused-function',
                     '-I', str(ROOT / 'emulator/qemu'), '-pthread', str(harness), '-o', str(binary)], check=True)
-    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'ok'
