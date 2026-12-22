@@ -30,6 +30,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "target/sh4/cpu.h"
@@ -47,6 +48,7 @@
 #include "hw/timer/tmu012.h"
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
+#include "system/cpus.h"
 #include "system/reset.h"
 #include "system/system.h"
 #include "chardev/char-fe.h"
@@ -4077,6 +4079,8 @@ struct CdjSdhiState {
     QEMUTimer *insert_timer;
     qemu_irq irq;
     QEMUTimer *data_timer;
+    QEMUBH *io_bh;                  /* card I/O handed to the main loop */
+    bool io_pending;                /* io_bh owes the armed block its I/O */
     /* CDJ_SD_READ_BPS and CDJ_READ_LOG; see cdj2000_media_rate.h. */
     CdjMediaRate rate;
     int64_t block_added_ns;         /* what the rate adds to the armed block */
@@ -4201,6 +4205,7 @@ static void cdj_sdhi_command(CdjSdhiState *s, uint16_t cmd)
     s->buf_len = 0;
     s->buf_pos = 0;
     s->blocks_left = 0;
+    s->io_pending = false;
 
     /* A card the input channel took out answers nothing at all. */
     len = s->ejected ? 0 : sdbus_do_command(&s->sdbus, &request, response,
@@ -4307,16 +4312,57 @@ static void cdj_sdhi_block_done(CdjSdhiState *s)
     }
 }
 
-/* A full block has been handed over; give it to the card and move on. */
-static void cdj_sdhi_flush_block(CdjSdhiState *s)
+/* The armed block's card I/O: read it into the buffer, or write it out. */
+static void cdj_sdhi_card_io_bh(void *opaque)
 {
+    CdjSdhiState *s = opaque;
     unsigned i;
 
+    if (!s->io_pending || !s->buf_len) {
+        return;                     /* a command, reset or eject came first */
+    }
+    s->io_pending = false;
+    if (!s->writing) {
+        cdj_sdhi_fill_block(s);
+        return;
+    }
     for (i = 0; i < s->buf_len; i++) {
         sdbus_write_byte(&s->sdbus, s->buf[i]);
     }
     s->buf_pos = 0;
     cdj_sdhi_block_done(s);
+}
+
+/*
+ * sd.c reads and writes the image with blk_pread()/blk_pwrite(), which poll
+ * the main AioContext until the request is done.  From the vCPU thread --
+ * MMIO and DMA, and under -icount every virtual-clock timer -- that poll runs
+ * beside the main loop's own poll of the same context, and it can miss the
+ * completion for good: the vCPU sleeps in aio_poll() holding the BQL with
+ * the request done, the main loop waits for the BQL, and the deck stops (a
+ * LINK partner then waits for it too).  Measured with a 65535-block CMD18
+ * and the guest polling RXRDY: under -icount it hung twice, 50 s and 85 s
+ * in; without -icount, where the timer runs on the main loop, it passed.
+ * So the vCPU thread leaves the I/O to a bottom half, which the main loop
+ * runs; on the main loop (no -icount, qtest) it happens at once, as before.
+ */
+static void cdj_sdhi_card_io(CdjSdhiState *s)
+{
+    s->io_pending = true;
+    if (qemu_in_vcpu_thread()) {
+        qemu_bh_schedule(s->io_bh);
+    } else {
+        cdj_sdhi_card_io_bh(s);
+    }
+}
+
+/* A full block has been handed over; give it to the card and move on. */
+static void cdj_sdhi_flush_block(CdjSdhiState *s)
+{
+    /* Busy until the card has it: no second TXRQ for the same buffer. */
+    s->info2 &= ~SDHI_INFO2_TXRQ;
+    cdj_sdhi_update_irq(s);
+    cdj_sdhi_card_io(s);
 }
 
 static uint16_t cdj_sdhi_read_halfword(CdjSdhiState *s, hwaddr offset)
@@ -4536,7 +4582,7 @@ static void cdj_sdhi_data_ready(void *opaque)
         s->info2 |= SDHI_INFO2_TXRQ;
         cdj_sdhi_update_irq(s);
     } else {
-        cdj_sdhi_fill_block(s);
+        cdj_sdhi_card_io(s);
     }
 }
 
@@ -4633,6 +4679,7 @@ static bool cdj_sdhi_medium(void *opaque, int present, bool *now_in,
         s->ejected = true;
         s->inserted = false;
         s->buf_len = s->buf_pos = s->blocks_left = 0;
+        s->io_pending = false;
     } else if (present == 1 && (s->ejected || !s->inserted)) {
         timer_del(s->insert_timer);
         s->ejected = false;
@@ -4651,6 +4698,7 @@ static void cdj_sdhi_reset(DeviceState *dev)
     s->info1 = 0;
     s->info2 = 0;
     s->buf_len = s->buf_pos = s->blocks_left = 0;
+    s->io_pending = false;
     s->multi = false;
     s->writing = false;
     s->stop = 0;
@@ -4683,6 +4731,7 @@ static void cdj_sdhi_realize(DeviceState *dev, Error **errp)
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, dev, "sd-bus");
     s->insert_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_sdhi_insert, s);
     s->data_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_sdhi_data_ready, s);
+    s->io_bh = qemu_bh_new(cdj_sdhi_card_io_bh, s);
     cdj_media_rate_init(&s->rate, "sd", "CDJ_SD_READ_BPS");
 }
 
@@ -4843,7 +4892,7 @@ static bool cdj_sdhi_dma_write(unsigned nr_bytes, const uint8_t *buffer)
     CdjSdhiState *s = cdj_sdhi_singleton;
     unsigned i;
 
-    if (s == NULL || s->buf_len == 0 || !s->writing) {
+    if (s == NULL || s->buf_len == 0 || !s->writing || s->io_pending) {
         return false;
     }
     for (i = 0; i < nr_bytes && s->buf_pos < s->buf_len; i++) {
