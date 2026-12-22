@@ -20,6 +20,7 @@ licence of each.
 | `qemu-icount-notify-expired.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-mips-round.patch` | QEMU 11.x, after the MIPS patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-sh4-delay-slot-irq.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-mem-timing.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -190,6 +191,15 @@ virtual clock's timers itself, and before each of them it also woke every other
 timer list's owner, the main loop included, which then wanted the BQL the vCPU
 thread was holding. Now only a list with an expired timer is woken. The timers
 and their times are the same.
+`qemu-sh4-mem-timing.patch` gives a memory access of MAIN the time the SH7764
+spends on it (`target/sh4/cdj-mem.c`; RUNNING.md, "Memory waits"). It is off
+unless `CDJ_MAIN_MEM=1` or `CDJ_MAIN_MEM_LOG` is set, and it needs `-icount`:
+the translator then calls a helper after every load and store and for every
+32-byte line of code, the helper looks the line up in the tags of the two
+caches, and a wait is taken from the vCPU's instruction budget, as if that many
+instructions had run. Off, the translated code is the same as without the patch.
+`tests/test_qemu_sh4_mem_timing.py` times one loop per kind of access against
+TMU0 and against the bus cycles counted by hand.
 
 ### What each one costs
 

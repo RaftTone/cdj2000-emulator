@@ -1,0 +1,607 @@
+--- a/target/sh4/cdj-mem.c
++++ b/target/sh4/cdj-mem.c
+@@ -0,0 +1,409 @@
++/*
++ * CDJ-2000 emulator: what a memory access costs the SH7764.
++ *
++ * Under -icount every instruction takes the same guest time.  With
++ * CDJ_MAIN_MEM=1 an access that leaves the CPU core takes more: the 32 KB
++ * instruction and operand caches are modelled as tags, and a miss, an
++ * uncached (P2) access, the DSP's window, the flash and the on-chip registers
++ * wait for one external bus.  The wait is charged as instructions that did not
++ * run (icount_decr), so timers, interrupts and the co-simulation's lock-step
++ * see it as they see code, and two runs stay identical.
++ *
++ * CDJ_MAIN_MEM=0 with CDJ_MAIN_MEM_LOG counts and logs, and charges nothing.
++ *
++ * Numbers: SH7764 hardware manual R01UH0360JJ0300 and what the firmware's
++ * reset code (flash 0x12c..0x19e) writes to the memory controller.  All in
++ * cycles of the bus clock, 108 MHz: both clock modes the part has give
++ * CPU : SHwy : bus : peripheral = 6 : 2 : 2 : 1 (table 10.2), and the
++ * firmware's 1 ms tick puts the peripheral clock at 54 MHz.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/error-report.h"
++#include "qemu/seqlock.h"
++#include "cpu.h"
++#include "exec/helper-proto.h"
++#include "exec/icount.h"
++#include "system/cpu-timers-internal.h"
++#include "cdj-mem.h"
++
++#define BCK_PS      9259        /* 1 / 108 MHz */
++
++/*
++ * GUESS: the way from the CPU over the SuperHyway to the controller and back.
++ * The manual names the stages (11.12.2) but gives no cycle count.
++ */
++#define BUS_REQ     4
++#define BUS_RSP     2
++
++/* STR (0xff800018) = 0x00b80107, MIM = ..41: 32-bit SDRAM bus, open banks. */
++#define SDRAM_CL    3           /* SCL */
++#define SDRAM_ROW   (3 + 3)     /* SRP + SRCD: another row of the bank */
++#define SDRAM_BURST 8           /* always 32 bytes, a single access too */
++#define SDRAM_FIRST 2           /* the quadword asked for comes first */
++
++/* CS3WCR = 0x0240400a, CS3BCR = 0x42424300: T1 + RDS|WTS 4 + IW 11 + T2. */
++#define CS3_DATA    17
++#define CS3_BUSY    (17 + 2 + 4)    /* ADH 2, idle 4 (IWRRS, IWRWS, IWW) */
++
++/* CS0WCR = 0x01000209, a 16-bit flash: T1 + IW 9 + T2, ADH 1. */
++#define CS0_DATA    11
++#define CS0_BUSY    12
++
++/*
++ * GUESS for all on-chip registers: the one figure the manual has, the USB
++ * module's 8 cycles at the BWAIT it asks for at 108 MHz (21.3.2).
++ */
++#define REG_DATA    8
++
++enum {
++    M_FETCH, M_FETCH_P2, M_LOAD, M_STORE, M_WBACK, M_PREF,
++    M_P2_LOAD, M_P2_STORE, M_DSP_LOAD, M_DSP_STORE, M_FLASH,
++    M_REG_LOAD, M_REG_STORE, M_CLASSES
++};
++static const char *const class_name[M_CLASSES] = {
++    "fetch", "fetch-p2", "load", "store", "wback", "pref",
++    "p2-load", "p2-store", "dsp-load", "dsp-store", "flash",
++    "reg-load", "reg-store"
++};
++
++#define SETS        256         /* 4 ways of 256 lines of 32 bytes */
++#define WAYS        4
++#define VALID       1
++#define DIRTY       2
++
++typedef uint32_t Cache[SETS][WAYS];     /* line | flags, most recent first */
++
++#define STACK_SHIFT 8
++/* By r15: the SDRAM in 256-byte steps, and one for r15 elsewhere. */
++#define STACKS      (((64 * MiB) >> STACK_SHIFT) + 1)
++
++static struct {
++    bool charge;
++    int64_t insn_ps;
++    int64_t debt_ps;            /* stalled, not yet taken from the icount */
++    int64_t stalled_ps;         /* all of it so far, charged or not */
++    int64_t bus_free_ps;
++    uint32_t row[4];
++    Cache ic, oc;
++    uint64_t count[M_CLASSES];
++    int64_t stall_ps[M_CLASSES];
++
++    FILE *log;
++    int64_t last_ps, last_stalled_ps, line_ps;
++    unsigned stack;             /* running since last_ps */
++    int64_t (*stack_ps)[2];     /* guest time, and the waits in it */
++} m;
++
++bool cdj_mem_on(void)
++{
++    static int on = -1;
++
++    if (on < 0) {
++        const char *env = getenv("CDJ_MAIN_MEM");
++        const char *log = getenv("CDJ_MAIN_MEM_LOG");
++
++        m.charge = env && *env && strcmp(env, "0");
++        on = m.charge || (log && *log);
++        if (on && !icount_enabled()) {
++            warn_report("CDJ_MAIN_MEM needs -icount (boot_vm --cosim); "
++                        "ignored");
++            on = 0;
++        }
++        if (on) {
++            m.insn_ps = icount_to_ns(1000000) / 1000;
++            memset(m.row, 0xff, sizeof(m.row));
++            if (log && *log) {
++                m.log = fopen(log, "w");
++                if (!m.log) {
++                    error_report("CDJ_MAIN_MEM_LOG: %s: %s", log,
++                                 strerror(errno));
++                    exit(1);
++                }
++                m.stack_ps = g_malloc0_n(STACKS, sizeof(*m.stack_ps));
++                m.stack = STACKS - 1;
++            }
++            fprintf(stderr, "cdj2000-mem: %s, %" PRId64 " ps an instruction "
++                    "(CDJ_MAIN_MEM)\n", m.charge ? "memory waits charged"
++                    : "counting only", m.insn_ps);
++        }
++    }
++    return on;
++}
++
++/*
++ * Guest time since the start, without QEMU's own clock warps.  When only
++ * counting it runs ahead of QEMU's by the waits, or they would pile up.
++ */
++static int64_t now_ps(CPUState *cpu)
++{
++    int64_t left = cpu->neg.icount_decr.u16.low + cpu->icount_extra;
++
++    return (timers_state.qemu_icount + cpu->icount_budget - left) * m.insn_ps
++           + (m.charge ? m.debt_ps : m.stalled_ps);
++}
++
++/*
++ * Take the debt from the instructions the vCPU may still run.  From all of
++ * them: how they are split over the two counters depends on the host's timing.
++ */
++static void pay(CPUState *cpu)
++{
++    int64_t left = cpu->neg.icount_decr.u16.low + cpu->icount_extra;
++    int64_t n = MIN(m.debt_ps / m.insn_ps, left);
++    int64_t low = MIN(n, cpu->neg.icount_decr.u16.low);
++
++    cpu->neg.icount_decr.u16.low -= low;
++    cpu->icount_extra -= n - low;
++    m.debt_ps -= n * m.insn_ps;
++}
++
++static void stall(int class, int64_t ps)
++{
++    m.count[class]++;
++    m.stall_ps[class] += ps;
++    m.stalled_ps += ps;
++    if (m.charge) {
++        m.debt_ps += ps;
++    }
++}
++
++/* A read the CPU waits for, a write, a line read behind the CPU's back. */
++enum { READ, WRITE, FILL };
++
++/*
++ * One access on the external bus: it starts when the bus is free, the CPU has
++ * its data `data` cycles later and the bus is taken for `busy`.  For WRITE and
++ * FILL the CPU waits only while an earlier access holds the bus.
++ */
++static int64_t bus(int64_t now, int data, int busy, int how)
++{
++    int64_t ask = now + BUS_REQ * BCK_PS;
++    int64_t start = MAX(ask, m.bus_free_ps);
++
++    m.bus_free_ps = start + busy * BCK_PS;
++    return how == READ ? start - now + (data + BUS_RSP) * BCK_PS : start - ask;
++}
++
++static int64_t sdram(int64_t now, uint32_t phys, int how)
++{
++    uint32_t bank = phys >> 12 & 3, row = phys >> 11;   /* table 11.18 */
++    int open = m.row[bank] == row ? 0 : SDRAM_ROW;
++
++    m.row[bank] = row;
++    return bus(now, open + SDRAM_CL + SDRAM_FIRST,
++               open + (how == WRITE ? 0 : SDRAM_CL) + SDRAM_BURST, how);
++}
++
++/* `size` bytes of whatever is at `phys`, not through a cache. */
++static int64_t external(int64_t now, uint32_t phys, int size, int how)
++{
++    int n;
++
++    switch (phys >> 26 & 7) {
++    case 0:
++        n = MAX(size / 2, 1);
++        return bus(now, (n - 1) * CS0_BUSY + CS0_DATA, n * CS0_BUSY, how);
++    case 1:
++    case 2:
++        return sdram(now, phys, how);
++    case 3:
++        n = MAX(size / 4, 1);
++        return bus(now, (n - 1) * CS3_BUSY + CS3_DATA, n * CS3_BUSY, how);
++    default:                    /* on-chip: not on the external bus */
++        return how != READ ? 0 : (BUS_REQ + REG_DATA + BUS_RSP) * BCK_PS;
++    }
++}
++
++/* The line's entry, moved to the front; false if it was not there. */
++static bool lookup(Cache c, uint32_t line, uint32_t *evicted)
++{
++    uint32_t *way = c[line >> 5 & (SETS - 1)], entry;
++    int i;
++
++    for (i = 0; i < WAYS - 1 && (way[i] & ~DIRTY) != (line | VALID); i++) {
++    }
++    entry = way[i];
++    memmove(way + 1, way, i * sizeof(*way));
++    if ((entry & ~DIRTY) == (line | VALID)) {
++        way[0] = entry;
++        return true;
++    }
++    *evicted = entry;
++    way[0] = line | VALID;
++    return false;
++}
++
++static void write_back(CPUState *cpu, uint32_t entry)
++{
++    if ((entry & (VALID | DIRTY)) == (VALID | DIRTY)) {
++        /* From the write-back buffer, after the fill: the CPU goes on. */
++        external(now_ps(cpu), entry & ~31, 32, WRITE);
++        stall(M_WBACK, 0);
++    }
++}
++
++static bool cached(uint32_t addr)
++{
++    /*
++     * shortcut: CCR is not read, P0, P1 and P3 always go through the caches;
++     * the firmware turns both on before the application runs.
++     */
++    return addr < 0xa0000000 || (addr >= 0xc0000000 && addr < 0xe0000000);
++}
++
++static void log_line(int64_t now)
++{
++    int i;
++
++    fprintf(m.log, "T %.6f", now / 1e12);
++    for (i = 0; i < M_CLASSES; i++) {
++        fprintf(m.log, " %s %" PRIu64 " %" PRId64, class_name[i], m.count[i],
++                m.stall_ps[i] / 1000);
++        m.count[i] = m.stall_ps[i] = 0;
++    }
++    fprintf(m.log, "\n");
++    for (i = 0; i < STACKS; i++) {
++        if (m.stack_ps[i][0]) {
++            fprintf(m.log, "S %x %" PRId64 " %" PRId64 "\n",
++                    i == STACKS - 1 ? 0 : 0x04000000 + (i << STACK_SHIFT),
++                    m.stack_ps[i][0] / 1000, m.stack_ps[i][1] / 1000);
++            m.stack_ps[i][0] = m.stack_ps[i][1] = 0;
++        }
++    }
++    fflush(m.log);
++}
++
++/* The code of a TB enters another cache line. */
++void HELPER(cdj_fetch)(CPUSH4State *env, uint32_t addr)
++{
++    CPUState *cpu = env_cpu(env);
++    uint32_t line = addr & 0x1fffffe0, evicted;
++    int64_t now;
++
++    if (m.log) {
++        uint32_t at = (env->gregs[15] & 0x1fffffff) - 0x04000000;
++
++        now = now_ps(cpu);
++        m.stack_ps[m.stack][0] += now - m.last_ps;
++        m.stack_ps[m.stack][1] += m.stalled_ps - m.last_stalled_ps;
++        m.last_ps = now;
++        m.last_stalled_ps = m.stalled_ps;
++        m.stack = MIN(at >> STACK_SHIFT, STACKS - 1);
++        now -= m.charge ? 0 : m.stalled_ps;     /* as QEMU's devices have it */
++        if (now - m.line_ps >= 1000000000000) {
++            m.line_ps = now;
++            log_line(now);
++        }
++    }
++    if (!cached(addr)) {
++        stall(M_FETCH_P2, external(now_ps(cpu), line, 32, READ));
++    } else if (!lookup(m.ic, line, &evicted)) {
++        stall(M_FETCH, external(now_ps(cpu), line, 32, READ));
++    }
++    if (m.debt_ps >= m.insn_ps) {
++        pay(cpu);
++    }
++}
++
++/* A load or store that was done; `op` is log2 of its size | CDJ_MEM_*. */
++void HELPER(cdj_mem)(CPUSH4State *env, uint32_t addr, uint32_t op)
++{
++    CPUState *cpu = env_cpu(env);
++    uint32_t phys = addr & 0x1fffffff, line = phys & ~31, evicted;
++    bool store = op & CDJ_MEM_STORE;
++    int class;
++
++    if (cached(addr)) {
++        uint32_t *front = m.oc[line >> 5 & (SETS - 1)];
++
++        if (likely((front[0] & ~DIRTY) == (line | VALID)) ||
++            lookup(m.oc, line, &evicted)) {
++            front[0] |= store ? DIRTY : 0;
++            return;
++        }
++        front[0] |= store ? DIRTY : 0;
++        if (!(op & CDJ_MEM_NOFILL)) {
++            /* A store does not wait for the rest of its line. */
++            int how = store || (op & CDJ_MEM_PREF) ? FILL : READ;
++
++            class = op & CDJ_MEM_PREF ? M_PREF : store ? M_STORE : M_LOAD;
++            stall(class, external(now_ps(cpu), line, 32, how));
++        }
++        write_back(cpu, evicted);
++    } else {
++        if (addr >= 0xe0000000) {
++            if (addr < 0xe4000000 && (op & CDJ_MEM_PREF)) {
++                /* A store queue goes out: to P0's address, QACR's area. */
++                stall(M_PREF, external(now_ps(cpu), 0x04000000 |
++                                       (phys & 0x03ffffe0), 32, WRITE));
++                pay(cpu);
++                return;
++            }
++            if (addr < 0xfc000000 || (addr >> 16) == 0xff00) {
++                return;         /* store queues, IL memory, arrays, CCN */
++            }
++            class = store ? M_REG_STORE : M_REG_LOAD;
++        } else if (op & CDJ_MEM_PREF) {
++            return;
++        } else {
++            switch (phys >> 26 & 7) {
++            case 0:
++                class = M_FLASH;
++                break;
++            case 1:
++            case 2:
++                class = store ? M_P2_STORE : M_P2_LOAD;
++                break;
++            case 3:
++                class = store ? M_DSP_STORE : M_DSP_LOAD;
++                break;
++            default:
++                class = store ? M_REG_STORE : M_REG_LOAD;
++                break;
++            }
++        }
++        stall(class, external(now_ps(cpu), addr >= 0xe0000000 ? 0x1c000000
++                              : phys, 1 << (op & 7), store ? WRITE : READ));
++    }
++    pay(cpu);
++}
++
++/* ocbi (drop), ocbp (write back and drop), ocbwb (write back). */
++void HELPER(cdj_ocb)(CPUSH4State *env, uint32_t addr, uint32_t op)
++{
++    CPUState *cpu = env_cpu(env);
++    uint32_t line = addr & 0x1fffffe0;
++    uint32_t *way = m.oc[line >> 5 & (SETS - 1)];
++    int i;
++
++    for (i = 0; cached(addr) && i < WAYS; i++) {
++        if ((way[i] & ~DIRTY) == (line | VALID)) {
++            if (op != CDJ_OCBI && (way[i] & DIRTY)) {
++                stall(M_WBACK, external(now_ps(cpu), line, 32, WRITE));
++                way[i] &= ~DIRTY;
++            }
++            if (op != CDJ_OCBWB) {
++                way[i] = 0;
++            }
++            break;
++        }
++    }
++    pay(cpu);
++}
++
++/* icbi: the line leaves the instruction cache. */
++void HELPER(cdj_icbi)(CPUSH4State *env, uint32_t addr)
++{
++    uint32_t line = addr & 0x1fffffe0;
++    uint32_t *way = m.ic[line >> 5 & (SETS - 1)];
++    int i;
++
++    for (i = 0; i < WAYS; i++) {
++        if ((way[i] & ~DIRTY) == (line | VALID)) {
++            way[i] = 0;
++        }
++    }
++}
+--- a/target/sh4/cdj-mem.h
++++ b/target/sh4/cdj-mem.h
+@@ -0,0 +1,22 @@
++/*
++ * CDJ-2000 emulator: what a memory access costs the SH7764 (cdj-mem.c).
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef SH4_CDJ_MEM_H
++#define SH4_CDJ_MEM_H
++
++/* The second argument of the cdj_mem helper: log2 of the size and these. */
++#define CDJ_MEM_STORE   8
++#define CDJ_MEM_NOFILL  16      /* movca.l: the line is not read */
++#define CDJ_MEM_PREF    32
++
++/* ... and of cdj_ocb. */
++#define CDJ_OCBI        0
++#define CDJ_OCBP        1
++#define CDJ_OCBWB       2
++
++/* CDJ_MAIN_MEM or CDJ_MAIN_MEM_LOG is set, and QEMU runs with -icount. */
++bool cdj_mem_on(void);
++
++#endif
+--- a/target/sh4/helper.h
++++ b/target/sh4/helper.h
+@@ -42,3 +42,11 @@
+ DEF_HELPER_FLAGS_2(ftrc_DT, TCG_CALL_NO_WG, i32, env, f64)
+ DEF_HELPER_3(fipr, void, env, i32, i32)
+ DEF_HELPER_2(ftrv, void, env, i32)
++
++#ifndef CONFIG_USER_ONLY
++/* cdj-mem.c: they change no register; cdj_fetch reads r15. */
++DEF_HELPER_FLAGS_2(cdj_fetch, TCG_CALL_NO_WG, void, env, i32)
++DEF_HELPER_FLAGS_3(cdj_mem, TCG_CALL_NO_RWG, void, env, i32, i32)
++DEF_HELPER_FLAGS_3(cdj_ocb, TCG_CALL_NO_RWG, void, env, i32, i32)
++DEF_HELPER_FLAGS_2(cdj_icbi, TCG_CALL_NO_RWG, void, env, i32)
++#endif
+--- a/target/sh4/meson.build
++++ b/target/sh4/meson.build
+@@ -6,6 +6,9 @@
+   'translate.c',
+ ))
+ 
++sh4_system_ss = ss.source_set()
++sh4_system_ss.add(files('cdj-mem.c'))
++
+ sh4_common_system_ss = ss.source_set()
+ sh4_common_system_ss.add(files(
+   'gdbstub.c',
+@@ -17,4 +20,5 @@
+ 
+ target_arch += {'sh4': sh4_ss}
+ target_user_arch += {'sh4': sh4_user_ss}
++target_system_arch += {'sh4': sh4_system_ss}
+ target_common_system_arch += {'sh4': sh4_common_system_ss}
+--- a/target/sh4/translate.c
++++ b/target/sh4/translate.c
+@@ -23,6 +23,7 @@
+ #include "exec/helper-proto.h"
+ #include "exec/helper-gen.h"
+ #include "exec/cdj-tcg-prof.h"
++#include "cdj-mem.h"
+ #include "exec/translation-block.h"
+ #include "exec/translator.h"
+ #include "exec/target_page.h"
+@@ -272,6 +273,62 @@
+  *                     same TB, compare the runtime target with the literal and
+  *                     chain directly when equal; otherwise look up as before.
+  */
++/*
++ * The memory model (cdj-mem.c): every load and store below also reports its
++ * address, after the access, so one that QEMU restarts is not charged twice.
++ */
++static void cdj_gen_mem(TCGv addr, uint32_t op)
++{
++#ifndef CONFIG_USER_ONLY
++    gen_helper_cdj_mem(tcg_env, addr, tcg_constant_i32(op));
++#endif
++}
++
++static bool cdj_gen_mem_on(void)
++{
++#ifdef CONFIG_USER_ONLY
++    return false;
++#else
++    return cdj_mem_on();
++#endif
++}
++
++static void cdj_gen_ocb(TCGv addr, uint32_t op)
++{
++#ifndef CONFIG_USER_ONLY
++    if (cdj_mem_on()) {
++        gen_helper_cdj_ocb(tcg_env, addr, tcg_constant_i32(op));
++    }
++#endif
++}
++
++/* The address as it was: the load may overwrite its own pointer. */
++static TCGv cdj_mem_addr(TCGv addr)
++{
++    TCGv copy = tcg_temp_new();
++
++    tcg_gen_mov_i32(copy, addr);
++    return copy;
++}
++
++#define CDJ_GEN_MEM(gen, val, addr, idx, memop, store) do {             \
++        if (cdj_gen_mem_on()) {                                         \
++            TCGv at_ = cdj_mem_addr(addr);                              \
++            (gen)(val, at_, idx, memop);                                \
++            cdj_gen_mem(at_, ((memop) & MO_SIZE) | (store));            \
++        } else {                                                        \
++            (gen)(val, addr, idx, memop);                               \
++        }                                                               \
++    } while (0)
++#define tcg_gen_qemu_ld_i32(v, a, i, m) \
++    CDJ_GEN_MEM(tcg_gen_qemu_ld_i32, v, a, i, m, 0)
++#define tcg_gen_qemu_ld_i64(v, a, i, m) \
++    CDJ_GEN_MEM(tcg_gen_qemu_ld_i64, v, a, i, m, 0)
++#define tcg_gen_qemu_st_i32(v, a, i, m) \
++    CDJ_GEN_MEM(tcg_gen_qemu_st_i32, v, a, i, m, CDJ_MEM_STORE)
++#define tcg_gen_qemu_st_i64(v, a, i, m) \
++    CDJ_GEN_MEM(tcg_gen_qemu_st_i64, v, a, i, m, CDJ_MEM_STORE)
++
+ static int cdj_knob_jcprof = -1, cdj_knob_fpscr = -1, cdj_knob_xpage = -1,
+            cdj_knob_callpred = -1;
+ #define CDJ_TB_JCPROF()   cdj_knob("CDJ_JCPROF", &cdj_knob_jcprof, false)
+@@ -1602,11 +1659,14 @@
+     case 0x00c3: /* movca.l R0,@Rm */
+         {
+             TCGv val = tcg_temp_new();
+-            tcg_gen_qemu_ld_i32(val, REG(B11_8), ctx->memidx,
+-                                MO_TEUL | MO_ALIGN);
++            (tcg_gen_qemu_ld_i32)(val, REG(B11_8), ctx->memidx,
++                                  MO_TEUL | MO_ALIGN);
+             gen_helper_movcal(tcg_env, REG(B11_8), val);
+-            tcg_gen_qemu_st_i32(REG(0), REG(B11_8), ctx->memidx,
+-                                MO_TEUL | MO_ALIGN);
++            (tcg_gen_qemu_st_i32)(REG(0), REG(B11_8), ctx->memidx,
++                                  MO_TEUL | MO_ALIGN);
++            if (cdj_gen_mem_on()) {
++                cdj_gen_mem(REG(B11_8), MO_32 | CDJ_MEM_STORE | CDJ_MEM_NOFILL);
++            }
+         }
+         ctx->has_movcal = 1;
+         return;
+@@ -1692,6 +1752,7 @@
+     case 0x0093: /* ocbi @Rn */
+         {
+             gen_helper_ocbi(tcg_env, REG(B11_8));
++            cdj_gen_ocb(REG(B11_8), CDJ_OCBI);
+         }
+         return;
+     case 0x00a3: /* ocbp @Rn */
+@@ -1699,14 +1760,24 @@
+         /* These instructions are supposed to do nothing in case of
+            a cache miss. Given that we only partially emulate caches
+            it is safe to simply ignore them. */
++        cdj_gen_ocb(REG(B11_8), (ctx->opcode & 0xf0ff) == 0x00a3 ? CDJ_OCBP
++                                                                 : CDJ_OCBWB);
+         return;
+     case 0x0083: /* pref @Rn */
++        if (cdj_gen_mem_on()) {
++            cdj_gen_mem(REG(B11_8), MO_32 | CDJ_MEM_PREF);
++        }
+         return;
+     case 0x00d3: /* prefi @Rn */
+         CHECK_SH4A
+         return;
+     case 0x00e3: /* icbi @Rn */
+         CHECK_SH4A
++#ifndef CONFIG_USER_ONLY
++        if (cdj_gen_mem_on()) {
++            gen_helper_cdj_icbi(tcg_env, REG(B11_8));
++        }
++#endif
+         return;
+     case 0x00ab: /* synco */
+         CHECK_SH4A
+@@ -2418,6 +2489,12 @@
+     }
+ 
+     ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
++#ifndef CONFIG_USER_ONLY
++    if ((ctx->base.pc_next == ctx->base.pc_first ||
++         !(ctx->base.pc_next & 31)) && cdj_mem_on()) {
++        gen_helper_cdj_fetch(tcg_env, tcg_constant_i32(ctx->base.pc_next));
++    }
++#endif
+     decode_opc(ctx);
+     ctx->base.pc_next += 2;
+ }
