@@ -1696,15 +1696,16 @@ now kept out of such sections by default. The crash itself is the
 firmware's to explain: a block on the free list of the export-database
 heap has its two header words overwritten.
 
-### The GUI board's reset line (`CDJ_GUI_RESET`)
+### The GUI board's reset line and an open link (`CDJ_GUI_RESET`, `CDJ_LINK_CUT`)
 
 MAIN can reset the GUI board: bit 5 of its port 0xfff10048, active low. Without the switch the emulator keeps the bit
-and nothing happens on it, so a GUI that MAIN gave up on stays as it is. The switch needs `--cosim` and is off by
-default; it is for the CDJ-2000 pair (the NXS board's line is not known).
+and nothing happens on it, so a GUI that MAIN gave up on stays as it is. Both switches need `--cosim` and are off by
+default; they are for the CDJ-2000 pair (the NXS board's line is not known).
 
 | variable | does |
 |---|---|
 | `CDJ_GUI_RESET=1` | the line reaches the GUI simulator: while it is low the board stands still, and when MAIN lets go it boots again, in the same guest time. QEMU prints `cdj2000: GUI reset line low at t=...`, the simulator `the board starts anew at guest t=...` |
+| `CDJ_LINK_CUT=FROM:TO[:requests\|:records]` | what the boards send each other between guest seconds FROM and TO is lost: both ways, only GUI to MAIN (`requests`) or only MAIN to GUI (`records`). TO 0 is for good. The reset line is not cut |
 
 Who does what (stock 4.33 MAIN, 4.20 GUI):
 

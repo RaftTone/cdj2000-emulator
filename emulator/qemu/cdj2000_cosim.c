@@ -96,6 +96,7 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
 
 enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4,
        COSIM_RESET = 5 };
+enum { CUT_REQUESTS = 1, CUT_RECORDS = 2 };
 #define COSIM_HEADER        20
 #define COSIM_PAYLOAD_MAX   8192
 #define COSIM_WAIT_NOTE_S   10          /* say so when the GUI is this slow */
@@ -127,6 +128,9 @@ static struct {
     /* the census, CDJ_COSIM_CENSUS=<guest seconds> (10) */
     uint64_t steps, waits, records, requests;
     int64_t wait_wall_ns, census_every, census_next;
+    unsigned cut_ways;                  /* CDJ_LINK_CUT */
+    int64_t cut_from, cut_to;
+    uint64_t cut_lost;
 } cs = { .listen_fd = -1, .fd = -1 };
 
 bool cdj_cosim_active(void)
@@ -208,6 +212,45 @@ static void cosim_send(unsigned type, int64_t t, const uint8_t *payload,
     }
 }
 
+/*
+ * CDJ_LINK_CUT=FROM:TO[:requests|:records]: the link is open from guest second
+ * FROM to TO, both ways or only GUI to MAIN (requests) or only MAIN to GUI
+ * (records).  TO of 0: for good.  What is sent meanwhile is lost; the boards'
+ * common time and the reset line are not touched.
+ */
+static void cosim_cut_init(void)
+{
+    const char *spec = getenv("CDJ_LINK_CUT");
+    double from, to;
+    int n = 0;
+
+    if (!spec || !*spec) {
+        return;
+    }
+    if (sscanf(spec, "%lf:%lf%n", &from, &to, &n) == 2
+        && from >= 0 && (to == 0 || to > from)) {
+        cs.cut_ways = !spec[n] ? CUT_REQUESTS | CUT_RECORDS
+                      : !strcmp(spec + n, ":requests") ? CUT_REQUESTS
+                      : !strcmp(spec + n, ":records") ? CUT_RECORDS : 0;
+    }
+    if (!cs.cut_ways) {
+        error_report("cdj2000-cosim: CDJ_LINK_CUT: not "
+                     "FROM:TO[:requests|:records]: %s", spec);
+        exit(1);
+    }
+    cs.cut_from = from * NANOSECONDS_PER_SECOND;
+    cs.cut_to = to ? to * NANOSECONDS_PER_SECOND : INT64_MAX;
+}
+
+static bool cosim_cut(unsigned way, int64_t t)
+{
+    if (!(cs.cut_ways & way) || t < cs.cut_from || t >= cs.cut_to) {
+        return false;
+    }
+    cs.cut_lost++;
+    return true;
+}
+
 /* Whole messages out of the input buffer: times, and requests to deliver. */
 static void cosim_parse(void)
 {
@@ -225,7 +268,7 @@ static void cosim_parse(void)
         if (cs.in_len - at < COSIM_HEADER + len) {
             break;
         }
-        if (type == COSIM_REQUEST && len) {
+        if (type == COSIM_REQUEST && len && !cosim_cut(CUT_REQUESTS, t)) {
             CosimDue *due = g_malloc(sizeof(*due) + len);
 
             due->due = t + cs.quantum;
@@ -301,6 +344,10 @@ static void cosim_census(int64_t now)
         return;
     }
     cs.census_next = now + cs.census_every;
+    if (cs.cut_ways) {
+        fprintf(stderr, "cdj2000-cosim: t=%.3f messages lost to CDJ_LINK_CUT "
+                "%" PRIu64 "\n", now / 1e9, cs.cut_lost);
+    }
     fprintf(stderr, "cdj2000-cosim: t=%.3f steps %" PRIu64 " waits %" PRIu64
             " (%.1f s of wall clock) records %" PRIu64 " requests %" PRIu64
             " gui at t=%.6f\n", now / 1e9, cs.steps, cs.waits,
@@ -491,7 +538,7 @@ static void cosim_step(void *opaque)
 
 void cdj_cosim_send_record(const uint8_t *frame, unsigned len)
 {
-    if (!cs.active || !cs.connected) {
+    if (!cs.active || !cs.connected || cosim_cut(CUT_RECORDS, cosim_now())) {
         return;
     }
     cs.records++;
@@ -528,6 +575,7 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     cs.poll = poll;
     cs.sink_opaque = opaque;
     g_queue_init(&cs.due);
+    cosim_cut_init();
 
     address.sin_port = htons(cs.port);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

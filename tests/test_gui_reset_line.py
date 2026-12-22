@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""MAIN's reset line to the GUI board (CDJ_GUI_RESET=1), without firmware.
+"""MAIN's reset line to the GUI board (CDJ_GUI_RESET=1) and the open link (CDJ_LINK_CUT), without firmware.
 
 The two ends are tested apart, each against a few lines of Python on the co-simulation socket: QEMU under qtest sends the
 line's edges, the Blackfin simulator holds the board and starts it anew in the same guest time, with its flash kept.
@@ -143,6 +143,19 @@ def test_a_reset_of_main_pulls_the_line_and_keeps_sdram_and_flash(main_board):
     assert int(q(f"readl {SDRAM + 0x1000:#x}"), 0) == 0xDEADBEEF
     assert int(q("readw 0x3e0000"), 0) == 0x1234 and int(q("readw 0x0"), 0) == 0x2211
     assert edges(gui) == [1, 0]
+
+
+@pytest.mark.parametrize("value", ["5", "5:4", "-1:4", "1:2:both", "1:2x"])
+def test_a_wrong_cut_stops_the_board(tmp_path, value):
+    if not QEMU.is_file():
+        pytest.skip("build the CDJ QEMU board or set CDJ_QEMU")
+    bios = tmp_path / "dummy.bin"
+    bios.write_bytes(bytes(16))
+    done = subprocess.run([str(QEMU), "-M", "cdj2000-main", "-bios", str(bios), "-display", "none", "-serial", "null",
+                           "-monitor", "none", "-S", "-qtest", "null"],
+                          env=clean_env(CDJ_COSIM=str(free_port()), CDJ_LINK_CUT=value),
+                          capture_output=True, text=True, timeout=20)
+    assert done.returncode != 0 and "CDJ_LINK_CUT: not FROM:TO" in done.stderr
 
 
 # 'n' and a flash word written on the first start, 'o' when the word is there already; then a loop for ever.
