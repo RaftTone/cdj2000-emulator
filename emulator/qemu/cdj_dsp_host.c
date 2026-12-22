@@ -166,13 +166,23 @@ static void *host_thread(void *opaque)
              * the EDMA events come at the end of a chunk; MAIN's DSPINT lands
              * there too instead of between two slices, well inside the
              * quantum the core may run ahead anyway. */
-            if (h->last_stop == C66X_STOP_IDLE) {
+            if (h->last_stop == C66X_STOP_IDLE && h->after_slice) {
+                /* A chip that wants its events on time: wait out this
+                 * slice only. */
+                if (done < h->slice_cycles) {
+                    c66x_skip_cycles(h->core, h->slice_cycles - done);
+                    h->idle_skipped += h->slice_cycles - done;
+                }
+            } else if (h->last_stop == C66X_STOP_IDLE) {
                 if (run + done < h->cycles_per_chunk) {
                     c66x_skip_cycles(h->core, h->cycles_per_chunk - run - done);
                     h->idle_skipped += h->cycles_per_chunk - run - done;
                 }
                 run = h->cycles_per_chunk;
                 break;
+            }
+            if (h->after_slice) {
+                h->after_slice(h->chip);
             }
         }
         qemu_mutex_unlock(&h->lock);

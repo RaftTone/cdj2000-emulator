@@ -174,6 +174,35 @@ void jit_free(c66x_core *c);
 /* ------------------------------------------------------------------------ */
 /* memory (c66x_mem.c)                                                        */
 
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_set_mem_stall. File
+ * state, not in the core: the JIT modules are built against its layout. */
+extern struct c66x_mstall {
+    uint32_t lo, span;          /* span 0: off */
+    uint32_t rd, wr;
+    uint64_t pending;           /* cycles to freeze at the next boundary */
+    uint64_t reads, writes, cycles;
+} c66x_mstall;
+#define MSTALL(ea, write) do {                                             \
+        if (__builtin_expect((uint32_t)((ea) - c66x_mstall.lo) < c66x_mstall.span, 0)) { \
+            c66x_mstall.pending += (write) ? c66x_mstall.wr : c66x_mstall.rd;     \
+            if (write) c66x_mstall.writes++; else c66x_mstall.reads++;     \
+        }                                                                  \
+    } while (0)
+
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_check_write_ports. */
+extern struct c66x_wport {
+    int on;
+    const c66x_insn *in;        /* the instruction now executing */
+} c66x_wport;
+void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t load);
+
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_probe_pc. */
+extern unsigned c66x_nprobes;
+
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_irq_after_branch. */
+extern int c66x_irq_lenient;
+int probe_run(c66x_core *c, uint32_t pc);   /* nonzero: a probe sits at pc */
+
 static inline uint8_t *ram_ptr(c66x_core *c, uint32_t a, unsigned n)
 {
     ramreg *r = &c->ram[c->last_ram];
@@ -288,6 +317,8 @@ static inline hook *find_hook(c66x_core *c, uint32_t pc)
 static inline void sched(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx,
                          uint32_t val, uint8_t load)
 {
+    if (__builtin_expect(c66x_wport.on, 0) && !c->jit_cap)
+        wport_note(c, delay, kind, idx, load);
     if (__builtin_expect(c->jit_cap != NULL, 0)) {
         c66x_jit_cap *cap = c->jit_cap;
         if (cap->n < C66X_JIT_CAP)

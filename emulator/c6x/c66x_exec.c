@@ -244,9 +244,23 @@ static void take_branch(c66x_core *c, uint32_t target, xctx *x)
 
 static void spl_start(c66x_core *c, const c66x_insn *in, xctx *x);
 
+/* An address off its access size: the C6000 silicon drops the low bits (using the
+ * byte address would hide a program's misaligned pointer).  Counted, and the first few logged with the packet's address. */
+static uint64_t c6x_misaligned;         /* a file counter, not in c66x_stats: the JIT modules are built against the core's layout */
+static uint32_t ea_misaligned(c66x_core *c, const c66x_insn *in, uint32_t ea)
+{
+    if (c6x_misaligned++ < 32)
+        fprintf(stderr, "c6x: misaligned %u-byte access at 0x%08x by the packet at 0x%08x: aligned down to 0x%08x\n",
+                in->amask + 1u, ea, c->exec_pc, ea & ~(uint32_t)in->amask);
+    return ea & ~(uint32_t)in->amask;
+}
+#define EA_ALIGN(c, in, ea) (((ea) & (in)->amask) ? ea_misaligned(c, in, ea) : (ea))
+
 static inline void do_load(c66x_core *c, const c66x_insn *in)
 {
     uint32_t ea = mem_ea(c, &in->op[0]);
+    ea = EA_ALIGN(c, in, ea);
+    MSTALL(ea, 0);
     uint64_t val;
     switch (in->sub) {
     case LD_B:  val = (uint32_t)(int8_t)mem_read(c, ea, 1); break;
@@ -263,6 +277,8 @@ static inline void do_store(c66x_core *c, const c66x_insn *in, uint32_t pce1)
 {
     uint64_t val = opval(c, &in->op[0], pce1);
     uint32_t ea = mem_ea(c, &in->op[1]);
+    ea = EA_ALIGN(c, in, ea);
+    MSTALL(ea, 1);
     if (in->sub == LD_B) store_defer(c, ea, (uint32_t)val, 1);
     else if (in->sub == LD_H) store_defer(c, ea, (uint32_t)val, 2);
     else if (in->sub == LD_DW) {
@@ -294,6 +310,8 @@ static inline void store_word_fast(c66x_core *c, uint32_t ea, uint32_t v)
 int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
 {
     const c66x_operand *op = in->op;
+    if (__builtin_expect(c66x_wport.on, 0))
+        c66x_wport.in = in;
     HC(fop, in->fop);
     if (in->fop == F_NOP)
         return 0;
@@ -311,6 +329,8 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                 if (in->mfast & 0x20)
                     ea = base;
             }
+            ea = EA_ALIGN(c, in, ea);
+            MSTALL(ea, 0);
             ramreg *rr = &c->ram[c->last_ram];
             /* mem_read's RAM path, minus the idle tracker when it would act */
             if ((!c->idle_armed || c->isr_depth || c->idle_fx)
@@ -338,6 +358,8 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
                 if (in->mfast & 0x20)
                     ea = base;
             }
+            ea = EA_ALIGN(c, in, ea);
+            MSTALL(ea, 1);
             if (in->mfast & 0x40) {
                 /* stdw: low word at ea, high word at ea + 4 */
                 uint32_t hi = c->reg[op[0].reg_hi];
@@ -416,6 +438,8 @@ int fop_run(c66x_core *c, const c66x_insn *in, uint32_t next_pc)
     case F_EXTU:   r = (a << (op[1].val & 31)) >> (op[2].val & 31); dst = 3; break;
     default:       return 0;
     }
+    if (__builtin_expect(c66x_wport.on, 0))
+        wport_note(c, 0, WK_REG, op[dst].reg, 0);
     if (c->imm_n < IMM_DEPTH)
         c->imm[c->imm_n++] = (wq_ent){ WK_REG, op[dst].reg, 0, r };
     return 0;
@@ -434,6 +458,8 @@ void exec_insn(c66x_core *c, c66x_insn *in, xctx *x)
 
     c->st.insns++;
     HC(handler, h);
+    if (__builtin_expect(c66x_wport.on, 0))
+        c66x_wport.in = in;
 
     if (in->xnops > x->extra_nops)
         x->extra_nops = in->xnops;

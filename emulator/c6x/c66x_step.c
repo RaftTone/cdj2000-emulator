@@ -245,9 +245,26 @@ enum { FAST_BUDGET, FAST_STOP, FAST_HANDOFF };
  * program fetch enabled, and a cached packet with no SPLOOP-family instruction.
  * Each cycle commits its writes first; a cycle that fails a condition is handed
  * back to the general loop already committed (FAST_HANDOFF). */
+int c66x_irq_lenient;
+
+void c66x_irq_after_branch(c66x_core *c, int on)
+{
+    (void)c;
+    c66x_irq_lenient = on;
+}
+
 static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
 {
     for (;;) {
+        if (__builtin_expect(c66x_mstall.pending != 0, 0)) {
+            /* Memory wait states: the pipeline freezes, as for a cross-path
+             * stall, so the writes in flight land as many cycles later. */
+            uint64_t n = c66x_mstall.pending;
+            c66x_mstall.pending = 0;
+            c66x_mstall.cycles += n;
+            c->wq_base -= (unsigned)n;
+            c->cycle += n;
+        }
         if (c->cycle >= end)
             return FAST_BUDGET;
         if (__builtin_expect(c->jit_committed, 0))
@@ -286,6 +303,8 @@ static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
                 return FAST_HANDOFF;
             /* Hooks fire in the general loop: hand only the hooked packet to it. */
             if (c->nhooks && find_hook(c, c->pc))
+                return FAST_HANDOFF;
+            if (__builtin_expect(c66x_nprobes != 0, 0) && probe_run(NULL, c->pc))
                 return FAST_HANDOFF;
             uint32_t pc = c->pc;
             const pkc_ent *pe = &c->pkc[PKC_SLOT(pc)];
@@ -679,7 +698,7 @@ c66x_stop c66x_step(c66x_core *c, uint64_t budget, uint64_t *executed)
             if (n) {
                 if (c->spl.active)
                     c->st.irq_wait_sploop++;
-                else if (c->nbr || c->branch_block)
+                else if (c->nbr || (c->branch_block && !c66x_irq_lenient))
                     c->st.irq_wait_branch++;
                 else {
                     take_interrupt(c, n, c->spl_irq_pending ? c->spl_irq_ret : c->pc);
@@ -712,6 +731,8 @@ c66x_stop c66x_step(c66x_core *c, uint64_t budget, uint64_t *executed)
                 stop = C66X_STOP_IDLE;
                 break;
             }
+            if (__builtin_expect(c66x_nprobes != 0, 0))
+                probe_run(c, c->pc);
             hook *hk = c->nhooks ? find_hook(c, c->pc) : NULL;
             if (hk) {
                 if (hk->fn(c, hk->opaque)) {

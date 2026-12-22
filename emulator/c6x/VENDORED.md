@@ -45,6 +45,45 @@ strict C67x+):
   behaviour. Cause: NEW FIRMWARE 1.2-test15 carried two C64x `mvk .L1` words (gas without `-march`
   for `zero .L1`) that the C66x core ran and that hung a real deck's DSP.
 
+11.12.2026, `c66x_decode.h`, `c66x_exec.c`, `c66x_mem.c` (aligned access):
+
+- `classify` gives each load and store `amask`, the address bits the C67x+ drops (size - 1; 0 for bytes and
+  the `ldn` / `stn` forms). `do_load`, `do_store` and `fop_run`'s fast forms align the address down
+  (`EA_ALIGN`), count it, and log the first 32 (`c6x: misaligned N-byte access at A by the packet at P`).
+  Every interpreted path takes them, the packet cache included. Compiled modules (`C66X_JIT`) do not:
+  they run only where their bytes match the image they were built from.
+12.12.2026, `c66x.h`, `c66x_mem.c` (a program-cache watch for the C6727):
+
+- `c66x_watch_fetches(core, lo, hi, prefetch, fn, opaque)` reports the first fetch of each 32-byte line in
+  [lo, hi] (from `fetch_insn`, when a slot is decoded) and every host store (`c66x_invalidate`) that changes
+  the bytes of a line the core fetched, with the cycle and the packet of that fetch. The core has no L1P, so
+  it runs what the host wrote at once; on the chip a cached line keeps its old words. The state is a file
+  static (one core per process), not a field of the core: the JIT modules are built against its layout.
+
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_exec.c`, `c66x_mem.c`, `c66x_step.c` (memory wait states):
+
+- `c66x_set_mem_stall(core, lo, hi, rd, wr)` charges rd cycles per load and wr per store into [lo, hi]
+  (`MSTALL` in the load / store paths), applied at the next cycle boundary of `fast_cycles` as a pipeline
+  freeze (`wq_base` back by as many cycles as `cycle` moves on), so only time moves. Compiled code is not
+  charged. File state, as for the fetch watch.
+
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_exec.c`, `c66x_mem.c` (write-port conflicts):
+
+- `c66x_check_write_ports(core, on)`: `fop_run` and `exec_insn` note the instruction they run, and `sched`
+  (and the fast forms' immediate result) note each register write's landing cycle; two instructions landing
+  through one unit's port, or into one register, in one cycle are counted and logged. Load data and compiled
+  code are not checked.
+
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_mem.c`, `c66x_step.c` (probes):
+
+- `c66x_probe_pc(core, pc, fn, opaque)` calls fn before the execute packet at pc, which then runs as usual
+  (a hook replaces its packet). `fast_cycles` hands that packet to the general loop, which calls the probes.
+
+12.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_step.c` (interrupts after a branch):
+
+- `c66x_irq_after_branch(core, on)`: on, the general loop takes a pending interrupt as soon as no branch is in
+  flight, ignoring `branch_block` (the five packets after a branch). Off by default.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

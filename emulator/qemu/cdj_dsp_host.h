@@ -100,6 +100,10 @@ typedef struct CdjDspHost {
     /* Called with the core's lock held after each chunk it has run, with
      * the DSP's own clock; NULL for chips that need nothing paced. */
     void (*after_chunk)(void *chip, int64_t dsp_ns);
+    /* Called the same way after each slice, for a chip whose events need
+     * finer time than a chunk (an idle core then skips one slice at a
+     * time); NULL: not called. */
+    void (*after_slice)(void *chip);
     void *chip;
     CdjDspWires wires;
     Notifier profile_exit;      /* C66X_JIT_PROFILE: free the core at exit */

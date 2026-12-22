@@ -44,6 +44,208 @@ void invalidate_code(c66x_core *c, uint32_t a, uint32_t n)
 static void idle_dma_store(c66x_core *c, uint32_t addr, uint32_t len);
 static void idle_rs_follow(c66x_core *c, uint32_t a, uint32_t n);
 
+/* Local change (cdj2000-emulator, 12.12.2026): c66x_watch_fetches. File
+ * state, not in the core: the JIT modules are built against its layout. */
+static struct {
+    c66x_core *core;
+    uint32_t lo, nlines;
+    unsigned prefetch;
+    c66x_fetch_fn fn;
+    void *opaque;
+    struct fw_line {
+        uint64_t cycle;
+        uint32_t pc;
+        uint8_t state;          /* 0 not fetched, 1 fetched, 2 prefetched */
+        uint8_t bytes[32];      /* as fetched */
+    } *line;
+} fw;
+
+void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned prefetch, c66x_fetch_fn fn, void *opaque)
+{
+    free(fw.line);
+    memset(&fw, 0, sizeof fw);
+    if (!fn || hi < lo)
+        return;
+    lo &= ~31u;
+    fw.nlines = (hi - lo) / 32 + 1;
+    fw.line = calloc(fw.nlines, sizeof fw.line[0]);
+    fw.core = c;
+    fw.lo = lo;
+    fw.prefetch = prefetch;
+    fw.fn = fn;
+    fw.opaque = opaque;
+}
+
+struct c66x_mstall c66x_mstall;
+
+void c66x_set_mem_stall(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned rd, unsigned wr)
+{
+    (void)c;
+    memset(&c66x_mstall, 0, sizeof c66x_mstall);
+    if ((rd || wr) && hi >= lo) {
+        c66x_mstall.lo = lo;
+        c66x_mstall.span = hi - lo + 1 ? hi - lo + 1 : UINT32_MAX;
+        c66x_mstall.rd = rd;
+        c66x_mstall.wr = wr;
+    }
+}
+
+void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out)
+{
+    (void)c;
+    out->reads = c66x_mstall.reads;
+    out->writes = c66x_mstall.writes;
+    out->cycles = c66x_mstall.cycles;
+}
+
+struct c66x_wport c66x_wport;
+static struct {
+    uint32_t tag[WQ_SLOTS];             /* the landing cycle a slot holds */
+    const c66x_insn *port[WQ_SLOTS][8]; /* by unit: L1 L2 S1 S2 D1 D2 M1 M2 */
+    const c66x_insn *reg[WQ_SLOTS][64];
+    uint64_t conflicts;
+    unsigned logged;
+    uint32_t seen[32][2];
+} wp;
+
+void c66x_check_write_ports(c66x_core *c, int on)
+{
+    (void)c;
+    memset(&wp, 0, sizeof wp);
+    wp.tag[0] = 1;                      /* no slot matches cycle 0 by chance */
+    c66x_wport.on = on;
+    c66x_wport.in = NULL;
+}
+
+uint64_t c66x_write_port_conflicts(const c66x_core *c)
+{
+    (void)c;
+    return wp.conflicts;
+}
+
+static const char *const unit_names[8] = { "L1", "L2", "S1", "S2", "D1", "D2", "M1", "M2" };
+
+static void wport_conflict(c66x_core *c, const c66x_insn *a, const c66x_insn *b,
+                           const char *what, unsigned delay)
+{
+    wp.conflicts++;
+    for (unsigned i = 0; i < wp.logged; i++)
+        if (wp.seen[i][0] == a->addr && wp.seen[i][1] == b->addr)
+            return;
+    if (wp.logged == 32)
+        return;
+    wp.seen[wp.logged][0] = a->addr;
+    wp.seen[wp.logged][1] = b->addr;
+    wp.logged++;
+    fprintf(stderr, "c6x: write conflict, %s: the instructions at 0x%08x and 0x%08x land in the same "
+            "cycle (%u after the packet at 0x%08x)\n", what, a->addr, b->addr, delay + 1, c->exec_pc);
+}
+
+/* A write of the instruction now executing lands delay cycles after E1. */
+void wport_note(c66x_core *c, unsigned delay, uint8_t kind, uint8_t idx, uint8_t load)
+{
+    const c66x_insn *in = c66x_wport.in;
+    if (!in || kind != WK_REG || idx >= 64)
+        return;
+    uint32_t tag = (uint32_t)(c->cycle + c->wq_base + delay);
+    unsigned s = tag & (WQ_SLOTS - 1);
+    if (wp.tag[s] != tag) {
+        wp.tag[s] = tag;
+        memset(wp.port[s], 0, sizeof wp.port[s]);
+        memset(wp.reg[s], 0, sizeof wp.reg[s]);
+    }
+    const c66x_insn *other = wp.reg[s][idx];
+    if (other && other != in) {
+        char what[32];
+        snprintf(what, sizeof what, "two writes to %c%u", idx < 32 ? 'A' : 'B', idx & 31);
+        wport_conflict(c, other, in, what, delay);
+    }
+    wp.reg[s][idx] = in;
+    if (load || in->unit < 0 || in->unit > 7)
+        return;
+    other = wp.port[s][in->unit];
+    if (other && other != in) {
+        char what[32];
+        snprintf(what, sizeof what, "one .%s write port", unit_names[in->unit]);
+        wport_conflict(c, other, in, what, delay);
+    }
+    wp.port[s][in->unit] = in;
+}
+
+unsigned c66x_nprobes;
+static struct {
+    uint32_t pc;
+    void (*fn)(c66x_core *c, void *opaque);
+    void *opaque;
+} probes[8];
+
+void c66x_probe_pc(c66x_core *c, uint32_t pc,
+                   void (*fn)(c66x_core *c, void *opaque), void *opaque)
+{
+    (void)c;
+    if (c66x_nprobes < 8)
+        probes[c66x_nprobes++] = (typeof(probes[0])){ pc, fn, opaque };
+}
+
+/* c NULL: only say whether a probe sits at pc. */
+int probe_run(c66x_core *c, uint32_t pc)
+{
+    int hit = 0;
+    for (unsigned i = 0; i < c66x_nprobes; i++)
+        if (probes[i].pc == pc) {
+            hit = 1;
+            if (c)
+                probes[i].fn(c, probes[i].opaque);
+        }
+    return hit;
+}
+
+static void fw_take(c66x_core *c, uint32_t i, uint32_t pc, uint8_t state)
+{
+    struct fw_line *l = &fw.line[i];
+    uint8_t *p = ram_ptr(c, fw.lo + i * 32, 32);
+
+    l->cycle = c->cycle;
+    l->pc = pc;
+    l->state = state;
+    if (p)
+        memcpy(l->bytes, p, 32);
+}
+
+static void fw_fetch(c66x_core *c, uint32_t a)
+{
+    uint32_t i = (a - fw.lo) >> 5;
+
+    if (fw.line[i].state != 1) {
+        fw_take(c, i, a, 1);
+        fw.fn(c, fw.opaque, C66X_FETCH_FIRST, a, fw.lo + i * 32, c->cycle, a, 0);
+    }
+    for (uint32_t k = 1; k <= fw.prefetch && i + k < fw.nlines; k++)
+        if (!fw.line[i + k].state)
+            fw_take(c, i + k, a, 2);
+}
+
+static void fw_store(c66x_core *c, uint32_t addr, uint32_t len)
+{
+    uint64_t base = fw.lo, top = base + fw.nlines * 32ull, a1 = (uint64_t)addr + len;
+
+    if (a1 <= base || addr >= top)
+        return;
+    uint32_t i = addr > base ? (uint32_t)(addr - base) >> 5 : 0;
+    uint32_t j = (uint32_t)((a1 < top ? a1 : top) - 1 - base) >> 5;
+    for (; i <= j; i++) {
+        struct fw_line *l = &fw.line[i];
+        uint8_t *p = ram_ptr(c, fw.lo + i * 32, 32);
+        if (!l->state || !p || !memcmp(p, l->bytes, 32))
+            continue;
+        uint32_t at = addr > fw.lo + i * 32 ? addr : fw.lo + i * 32;
+        fw.fn(c, fw.opaque, C66X_FETCH_STALE, at, fw.lo + i * 32, l->cycle, l->pc, l->state == 2);
+        l->state = 0;
+    }
+}
+
 void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len)
 {
     if (c->rec && len) {
@@ -55,6 +257,8 @@ void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len)
             fwrite(p, 1, len, c->rec);
         }
     }
+    if (len && fw.core == c)
+        fw_store(c, addr, len);
     if (len)
         invalidate_code(c, addr, len);
     if (len && (c->idle_armed || c->idle_isr_disarmed)) {
@@ -458,6 +662,7 @@ static void classify(c66x_insn *in)
     case H_B: case H_BDEC: case H_BPOS: in->isbranch = 1; break;
     case H_LOAD:   in->xnops = in->prot ? 4 : 0; break;
     }
+    in->amask = 0;
     switch (in->handler) {
     case H_LOAD: case H_STORE:
         if (!strcmp(nm, "ldb") || !strcmp(nm, "stb")) in->sub = LD_B;
@@ -467,6 +672,9 @@ static void classify(c66x_insn *in)
         /* exact names: "ldw" contains "dw" and must stay a 4-byte access */
         else if (!strcmp(nm, "lddw") || !strcmp(nm, "ldndw")
                  || !strcmp(nm, "stdw") || !strcmp(nm, "stndw")) in->sub = LD_DW;
+        /* SPRU732 3.8.3: a load or store ignores the low address bits of its size; only the ldn / stn forms take any byte address */
+        in->amask = !strncmp(nm, "ldn", 3) || !strncmp(nm, "stn", 3) ? 0
+                  : in->sub == LD_B || in->sub == LD_BU ? 0 : in->sub == LD_H || in->sub == LD_HU ? 1 : in->sub == LD_DW ? 7 : 3;
         break;
     case H_ADDA: case H_SUBA:
         in->sub = nm[4] == 'b' ? 0 : nm[4] == 'h' ? 1 : nm[4] == 'w' ? 2 : 3;
@@ -562,6 +770,8 @@ c66x_insn *fetch_insn(c66x_core *c, uint32_t a)
         classify(in);
         b->valid |= 1u << slot;
         c->st.decodes++;
+        if (fw.core == c && a - fw.lo < fw.nlines * 32u)
+            fw_fetch(c, a);
     }
     return &b->insn[slot];
 }
