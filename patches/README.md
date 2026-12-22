@@ -723,3 +723,7 @@ still have it.
     arguments), so every register and memory is as at power-on, while the guest time, the socket and the flash's
     contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
     since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".
+21. `35-gdb-17.2-cosim-parked-step.patch`: a parked core stays parked across the co-simulation's steps until its next
+    event. A step used to end an IDLE early, at whatever guest time the two hosts' schedules put it (the PLL relock
+    at boot, 5 ms, was over after 50 us), so two runs of one input were not the same.
+    `tests/test_cosim_parked_step.py`, without firmware. Without `BFIN_COSIM` nothing changes.

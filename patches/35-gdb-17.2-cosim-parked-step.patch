@@ -1,0 +1,45 @@
+--- a/sim/bfin/interp.c
++++ b/sim/bfin/interp.c
+@@ -2240,20 +2240,29 @@
+ 	  if (bfin_cosim.active && sim_events_time (sd) >= bfin_cosim.next_ticks)
+ 	    bfin_cosim_step (sd, parked);
+ 	  if (parked)
+-	    {
+-	      int64_t next = STATE_EVENTS (sd)->time_from_event;
++	    for (;;)
++	      {
++		int64_t next = STATE_EVENTS (sd)->time_from_event, chunk;
+ 
+-	      if (next <= 0)
+-		next = 1;
+-	      /* Never past the co-simulation's next step.  */
+-	      if (bfin_cosim.active
+-		  && bfin_cosim.next_ticks - sim_events_time (sd) < next)
+-		next = bfin_cosim.next_ticks - sim_events_time (sd);
+-	      if (next <= 0)
+-		next = 1;
+-	      bfin_virt_parked (sd, next);
+-	      bfin_wall_deliver (sd, cpu, next);
+-	    }
++		if (next <= 0)
++		  next = 1;
++		chunk = next;
++		/* Never past the co-simulation's next step.  */
++		if (bfin_cosim.active
++		    && bfin_cosim.next_ticks - sim_events_time (sd) < next)
++		  chunk = bfin_cosim.next_ticks - sim_events_time (sd);
++		if (chunk <= 0)
++		  chunk = 1;
++		bfin_virt_parked (sd, chunk);
++		bfin_wall_deliver (sd, cpu, chunk);
++		if (chunk >= next)
++		  break;
++		/* A step on the way to the event is not the event: where it
++		   falls is up to the two hosts' schedules, and an IDLE that
++		   ended there made two runs of one input differ.  */
++		if (sim_events_time (sd) >= bfin_cosim.next_ticks)
++		  bfin_cosim_step (sd, parked);
++	      }
+ 	  else
+ 	    for (ticks = 0; ticks < CYCLE_DELAY; ++ticks)
+ 	      if (sim_events_tick (sd))
