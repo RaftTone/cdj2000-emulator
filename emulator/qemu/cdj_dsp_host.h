@@ -79,6 +79,7 @@ typedef struct CdjDspHost {
     int64_t slack_ns;           /* 0: the core may lag without bound */
     int64_t slack_poll_ns;
     int64_t lag_ns;             /* the core runs at least this far behind */
+    bool sync;                  /* no thread: chunks on the virtual clock */
     QEMUTimer *slack_timer;
     QemuMutex progress_lock;    /* @dsp_ns, for the slack timer's wait */
     QemuCond progress;

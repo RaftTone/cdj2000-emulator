@@ -62,6 +62,14 @@
  * is busy. The handshakes on the HPI command pins are not delayed: MAIN runs
  * the core itself for those (host_react). With a slack the slack is raised to
  * at least n plus a chunk, or MAIN would wait for a core that waits for it.
+ *
+ * CDJ_<chip>_SYNC=1 (under -icount only) takes the thread away. Which of
+ * MAIN's writes a chunk already sees, and which of its answers MAIN reads,
+ * is otherwise up to the host's scheduler, within the slack: two runs of one
+ * input differ. In sync mode a virtual-clock timer runs each chunk on MAIN's
+ * thread, at the time the thread may first start it, 50 us before the
+ * chunk's end: the core is from 50 us behind to 50 us ahead of the clock,
+ * MAIN never waits for it, and a run repeats exactly.
  */
 
 #define CHUNK_NS        CDJ_DSP_CHUNK_NS
@@ -128,10 +136,52 @@ static void host_note_offset(CdjDspHost *h, int64_t lag)
     }
 }
 
+/* With @lock held: a chunk, or the part of it done when MAIN wants the lock.
+ * Returns its cycles. */
+static uint64_t host_chunk(CdjDspHost *h)
+{
+    uint64_t done, run;
+
+    for (run = 0; run < h->cycles_per_chunk
+                  && !qatomic_read(&h->host_waiting);
+         run += h->slice_cycles) {
+        done = 0;
+        if (qatomic_read(&h->nposted)) {
+            host_apply_posted(h);
+        }
+        if (host_stopped(h, c66x_step(h->core, h->slice_cycles, &done))) {
+            break;
+        }
+        /* Nothing changes for an idle core before its next interrupt, and
+         * the EDMA events come at the end of a chunk; MAIN's DSPINT lands
+         * there too instead of between two slices, well inside the
+         * quantum the core may run ahead anyway. */
+        if (h->last_stop == C66X_STOP_IDLE && h->after_slice) {
+            /* A chip that wants its events on time: wait out this
+             * slice only. */
+            if (done < h->slice_cycles) {
+                c66x_skip_cycles(h->core, h->slice_cycles - done);
+                h->idle_skipped += h->slice_cycles - done;
+            }
+        } else if (h->last_stop == C66X_STOP_IDLE) {
+            if (run + done < h->cycles_per_chunk) {
+                c66x_skip_cycles(h->core, h->cycles_per_chunk - run - done);
+                h->idle_skipped += h->cycles_per_chunk - run - done;
+            }
+            run = h->cycles_per_chunk;
+            break;
+        }
+        if (h->after_slice) {
+            h->after_slice(h->chip);
+        }
+    }
+    return run;
+}
+
 static void *host_thread(void *opaque)
 {
     CdjDspHost *h = opaque;
-    uint64_t done, run;
+    uint64_t run;
 
     cdj_thread_prefer_fast_core();
     while (qatomic_read(&h->running)) {
@@ -160,39 +210,7 @@ static void *host_thread(void *opaque)
             g_usleep(1000);
             continue;
         }
-        for (run = 0; run < h->cycles_per_chunk
-                      && !qatomic_read(&h->host_waiting);
-             run += h->slice_cycles) {
-            done = 0;
-            if (qatomic_read(&h->nposted)) {
-                host_apply_posted(h);
-            }
-            if (host_stopped(h, c66x_step(h->core, h->slice_cycles, &done))) {
-                break;
-            }
-            /* Nothing changes for an idle core before its next interrupt, and
-             * the EDMA events come at the end of a chunk; MAIN's DSPINT lands
-             * there too instead of between two slices, well inside the
-             * quantum the core may run ahead anyway. */
-            if (h->last_stop == C66X_STOP_IDLE && h->after_slice) {
-                /* A chip that wants its events on time: wait out this
-                 * slice only. */
-                if (done < h->slice_cycles) {
-                    c66x_skip_cycles(h->core, h->slice_cycles - done);
-                    h->idle_skipped += h->slice_cycles - done;
-                }
-            } else if (h->last_stop == C66X_STOP_IDLE) {
-                if (run + done < h->cycles_per_chunk) {
-                    c66x_skip_cycles(h->core, h->cycles_per_chunk - run - done);
-                    h->idle_skipped += h->cycles_per_chunk - run - done;
-                }
-                run = h->cycles_per_chunk;
-                break;
-            }
-            if (h->after_slice) {
-                h->after_slice(h->chip);
-            }
-        }
+        run = host_chunk(h);
         qemu_mutex_unlock(&h->lock);
         /* An idle core has waited out the rest of its slices. */
         qemu_mutex_lock(&h->progress_lock);
@@ -208,6 +226,24 @@ static void *host_thread(void *opaque)
         }
     }
     return NULL;
+}
+
+/* CDJ_<chip>_SYNC: with the BQL held, which keeps MAIN's side out. */
+static void sync_tick(void *opaque)
+{
+    CdjDspHost *h = opaque;
+    int64_t virt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    host_note_offset(h, virt - h->dsp_ns);
+    while (h->running && h->dsp_ns + CHUNK_NS - AHEAD_NS + h->lag_ns <= virt) {
+        h->dsp_ns += CHUNK_NS * host_chunk(h) / h->cycles_per_chunk;
+        if (h->after_chunk) {
+            h->after_chunk(h->chip, h->dsp_ns);
+        }
+    }
+    if (h->running) {
+        timer_mod(h->slack_timer, h->dsp_ns + CHUNK_NS - AHEAD_NS + h->lag_ns);
+    }
 }
 
 /*
@@ -243,6 +279,9 @@ void cdj_dsp_host_lock(CdjDspHost *h)
     bool had_bql = bql_locked();
     int64_t t0 = get_clock();
 
+    if (h->sync) {
+        return;                 /* everything runs under the BQL */
+    }
     if (had_bql) {
         bql_unlock();
     }
@@ -261,6 +300,9 @@ void cdj_dsp_host_unlock(CdjDspHost *h)
 {
     bool had_bql = h->host_had_bql;
 
+    if (h->sync) {
+        return;
+    }
     qemu_mutex_unlock(&h->lock);
     if (had_bql) {
         bql_lock();
@@ -297,7 +339,7 @@ bool cdj_dsp_host_write_word(CdjDspHost *h, uint32_t addr, uint32_t val)
     if (!h->ram(h->chip, addr)) {
         return false;
     }
-    if (qatomic_read(&h->running)) {
+    if (qatomic_read(&h->running) && !h->sync) {
         qemu_mutex_lock(&h->posted_lock);
         if (h->nposted < DSP_HOST_MAX_POSTED) {
             h->posted[h->nposted] = (DspPostedWrite){ addr, val };
@@ -507,6 +549,8 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
     g_autofree char *lag_var = g_strdup_printf("CDJ_%s_LAG_US", env_prefix);
     const char *slack, *lag = getenv(lag_var);
     uint64_t lag_us = 0;
+    g_autofree char *sync_var = g_strdup_printf("CDJ_%s_SYNC", env_prefix);
+    const char *slack, *lag = getenv(lag_var), *sync = getenv(sync_var);
 
     h->name = name;
     h->enabled = !(on && !strcmp(on, "0"));
@@ -523,6 +567,11 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
     slack = getenv(slack_var);
     h->slack_ns = cdj_dsp_slack_ns(slack, icount_enabled());
     h->slack_poll_ns = cdj_dsp_slack_poll_ns(h->slack_ns);
+    h->sync = sync && strcmp(sync, "0") != 0;
+    if (h->sync && !icount_enabled()) {
+        warn_report("%s: %s needs -icount (boot_vm --cosim)", name, sync_var);
+        h->sync = false;
+    }
     /*
      * Holding MAIN back stops the virtual clock only under -icount (boot_vm
      * --cosim). Without it the virtual clock is the host's: a core slower
@@ -573,6 +622,12 @@ c66x_core *cdj_dsp_host_core(CdjDspHost *h, const c66x_bus *bus)
 
 static void host_start_thread(CdjDspHost *h)
 {
+    if (h->sync) {
+        h->slack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sync_tick, h);
+        timer_mod(h->slack_timer, h->dsp_ns + CHUNK_NS - AHEAD_NS + h->lag_ns);
+        info_report("%s: core run on MAIN's thread, a chunk at a time", h->name);
+        return;
+    }
     qemu_thread_create(&h->thread, h->name, host_thread, h,
                        QEMU_THREAD_DETACHED);
     if (h->slack_ns) {
