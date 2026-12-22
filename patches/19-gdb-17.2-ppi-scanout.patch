@@ -1,0 +1,191 @@
+--- a/sim/bfin/dv-bfin_dma.c
++++ b/sim/bfin/dv-bfin_dma.c
+@@ -48,6 +48,12 @@
+   unsigned long cdj_events;
+   int cdj_frame_done;		/* the 2D block just wrapped (a PPI frame) */
+   int cdj_fresh;		/* just enabled; the first pump is still due */
++  /* BFIN_PPI_SCANOUT: the rows of the frame being scanned, as the panel got
++     them, and where each came from, to find rows written after their scan.  */
++  bu8 *cdj_scan;
++  bu32 *cdj_scan_addr;
++  unsigned cdj_scan_rows, cdj_scan_row_bytes, cdj_scan_have;
++  double cdj_scan_t0;		/* guest seconds when row 0 went out */
+   /* BFIN_DMA_CENSUS: four numbers per channel, so that "the firmware armed N
+      receives" and "the peer was read N times" can be told apart.  r123 counted
+      1 379 calls to the GUI's own arming helper 0xb7c1aa against 22 064 64-byte
+@@ -315,6 +321,8 @@
+   int trace;
+   unsigned long trace_limit;
+   unsigned long ppi_delay;
++  int scanout;
++  int scan_tear;		/* BFIN_PPI_SCANOUT_TEAR: row after which to tear */
+ } bfin_dma_env;
+ 
+ static unsigned
+@@ -345,6 +353,13 @@
+   /* The fixed cap of 12 only ever showed the first 12 scanlines of the
+      first descriptor, which hid the shape of the descriptor chain.  */
+   bfin_dma_env.trace_limit = value && *value ? strtoul (value, NULL, 0) : 12;
++  bfin_dma_env.scanout = (value = getenv ("BFIN_PPI_SCANOUT")) && *value
++			  && strcmp (value, "0") != 0;
++  /* A positive control for the torn-frame check: once row N of a scanned
++     frame has gone out, flip a byte in the source of row 0, as a core that
++     writes into the buffer being scanned would.  Every frame is then torn.  */
++  bfin_dma_env.scan_tear = (value = getenv ("BFIN_PPI_SCANOUT_TEAR"))
++			    && *value ? (int) strtol (value, NULL, 0) : -1;
+   value = getenv ("BFIN_PPI_DMA_DELAY");
+   if (value && *value)
+     {
+@@ -352,7 +367,93 @@
+ 
+       if (configured != 0 && configured <= 100000000)
+ 	bfin_dma_env.ppi_delay = configured;
++    }
++}
++
++extern double bfin_guest_seconds (void);
++
++/* BFIN_PPI_SCANOUT=1: the ticks from one display row to the next when the
++   rows go out as the panel scans them, evenly over the frame period, with
++   what the division leaves over after the last row.  */
++static unsigned
++bfin_dma_scan_line_ticks (unsigned frame, unsigned lines, int frame_done)
++{
++  unsigned line;
++
++  if (lines == 0)
++    lines = 1;
++  line = frame / lines ? frame / lines : 1;
++  if (frame_done)
++    return frame > line * (lines - 1) ? frame - line * (lines - 1) : 1;
++  return line;
++}
++
++/* How many of ROWS rows of ROW_BYTES differ between what the panel scanned
++   and what memory holds now; FIRST and LAST get the outermost such rows.  */
++static unsigned
++bfin_dma_scan_changed_rows (const bu8 *scanned, const bu8 *now,
++			    unsigned row_bytes, unsigned rows,
++			    unsigned *first, unsigned *last)
++{
++  unsigned row, changed = 0;
++
++  for (row = 0; row < rows; ++row)
++    if (memcmp (scanned + (size_t) row * row_bytes,
++		now + (size_t) row * row_bytes, row_bytes) != 0)
++      {
++	if (!changed)
++	  *first = row;
++	*last = row;
++	++changed;
++      }
++  return changed;
++}
++
++/* The last row of a scanned frame went out: read every row again from where
++   it came from, and say so when the core wrote any of them after the panel
++   had scanned it -- the LCD then showed a frame that was half old and half
++   new, which a capture taken in one instant never contains.  */
++static void
++bfin_dma_scan_check (struct hw *me, struct bfin_dma *dma)
++{
++  static unsigned long frames, torn;
++  unsigned row, first = 0, last = 0, changed;
++  unsigned bytes = dma->cdj_scan_row_bytes;
++  bu8 *now = xmalloc ((size_t) bytes * dma->cdj_scan_rows);
++
++  ++frames;
++  /* Proof that the rows went out spread over the frame and not back to back:
++     the guest time from row 0 to the last row (about the frame period less
++     one row).  The first frames, then one in six hundred.  */
++  if (frames <= 3 || frames % 600 == 0)
++    {
++      fprintf (stderr, "ppi scanout: frame %lu scanned over %.3f ms"
++	       " (%u rows, t%.3f)\n", frames,
++	       (bfin_guest_seconds () - dma->cdj_scan_t0) * 1e3,
++	       dma->cdj_scan_rows, bfin_guest_seconds ());
++      fflush (stderr);
+     }
++  for (row = 0; row < dma->cdj_scan_rows; ++row)
++    if (sim_read (hw_system (me), dma->cdj_scan_addr[row],
++		  now + (size_t) row * bytes, bytes) != bytes)
++      memcpy (now + (size_t) row * bytes,
++	      dma->cdj_scan + (size_t) row * bytes, bytes);
++  changed = bfin_dma_scan_changed_rows (dma->cdj_scan, now, bytes,
++					dma->cdj_scan_rows, &first, &last);
++  free (now);
++  if (!changed)
++    return;
++  ++torn;
++  /* All of the first hundred, then one in a hundred: a firmware that always
++     draws into the scanned buffer would otherwise fill the log.  */
++  if (torn <= 100 || torn % 100 == 0)
++    {
++      fprintf (stderr, "ppi scanout: frame %lu torn, %u rows (%u..%u) written"
++	       " after their scan, start %#x, t%.3f; %lu of %lu frames torn\n",
++	       frames, changed, first, last, (unsigned) dma->start_addr,
++	       bfin_guest_seconds (), torn, frames);
++      fflush (stderr);
++    }
+ }
+ 
+ /* How long until this channel pumps again, in ticks.
+@@ -380,6 +481,9 @@
+     {
+       if (bfin_dma_env.ppi_delay)
+ 	return (unsigned) bfin_dma_env.ppi_delay;
++      if (bfin_wall_active () && bfin_dma_env.scanout)
++	return bfin_dma_scan_line_ticks (bfin_wall_frame_gap_ticks (0),
++					 dma->y_count, frame_done);
+       if (bfin_wall_active () && frame_done)
+ 	return bfin_wall_frame_gap_ticks (dma->y_count ? dma->y_count : 1);
+     }
+@@ -538,6 +642,48 @@
+       /* XXX: How to handle partial DMA transfers ?  */
+       if (ret % dma->ele_size)
+ 	goto error;
++      /* A whole contiguous row of a 2D display frame: keep it as scanned.  */
++      if (bfin_dma_env.scanout && (dma->config & DMA2D)
++	  && dma->curr_x_count == dma->x_count && dma->y_count
++	  && ret == dma->x_count * dma->ele_size
++	  && dma->x_modify == (bs16) dma->ele_size
++	  && strstr (hw_name (peer), "bfin_ppi") != NULL)
++	{
++	  unsigned row = dma->y_count - dma->curr_y_count;
++
++	  if (dma->cdj_scan_rows != dma->y_count
++	      || dma->cdj_scan_row_bytes != ret)
++	    {
++	      dma->cdj_scan_rows = dma->y_count;
++	      dma->cdj_scan_have = 0;
++	      dma->cdj_scan_row_bytes = ret;
++	      dma->cdj_scan = xrealloc (dma->cdj_scan, (size_t) ret
++					* dma->y_count);
++	      dma->cdj_scan_addr = xrealloc (dma->cdj_scan_addr,
++					     sizeof (bu32) * dma->y_count);
++	    }
++	  if (row == 0)
++	    {
++	      dma->cdj_scan_have = 0;
++	      dma->cdj_scan_t0 = bfin_guest_seconds ();
++	    }
++	  memcpy (dma->cdj_scan + (size_t) row * ret, buf, ret);
++	  dma->cdj_scan_addr[row] = dma->curr_addr;
++	  /* Only a frame scanned from its first row is checked.  */
++	  if (bfin_dma_env.scan_tear >= 0 && row == (unsigned) bfin_dma_env.scan_tear
++	      && dma->cdj_scan_have > 0)
++	    {
++	      bu8 byte;
++
++	      if (sim_read (hw_system (me), dma->cdj_scan_addr[0], &byte, 1) == 1)
++		{
++		  byte ^= 0x5a;
++		  sim_write (hw_system (me), dma->cdj_scan_addr[0], &byte, 1);
++		}
++	    }
++	  if (++dma->cdj_scan_have == dma->y_count)
++	    bfin_dma_scan_check (me, dma);
++	}
+       ret = hw_dma_write_buffer (peer, buf, 0, dma->curr_addr, ret, 0);
+       if (ret == 0)
+ 	goto reschedule;

@@ -657,3 +657,11 @@ still have it.
     `BFIN_STATS` prints a `STATS mem` line with the counters. Off by default, and then it costs one test per access.
     Not modelled: SDRAM refresh and banks, DMA taking the bus, the write buffer, dirty evictions, the guest's cache
     flush and invalidate instructions.
+
+19. `19-gdb-17.2-ppi-scanout.patch`: `BFIN_PPI_SCANOUT=1` sends the display DMA's rows at the panel's pace, the
+    frame period over Y_COUNT rows, instead of back to back at the end of the period, so a published frame is what
+    the panel scanned and not the buffer at one instant. At the end of each frame the rows are read again from
+    where they came from, and a `ppi scanout: frame N torn` line says how many the core wrote after their scan
+    (a frame the deck shows half old and half new), and `scanned over X ms` lines show the rows really were spread over
+    the frame; `BFIN_PPI_SCANOUT_TEAR=N` forces a torn frame as a positive control. Off by default; paced time bases only; `BFIN_PPI_DMA_DELAY`
+    still overrides it. See RUNNING.md, "What the glass shows while the GUI draws".
