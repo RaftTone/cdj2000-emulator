@@ -634,6 +634,12 @@ def main() -> int:
         parser.error("--trace and --poke both need the gdb stub; run them "
                      "in separate runs")
 
+    # RUNNING.md, "Faster, repeatable runs": the boards' link in shared memory, the DSP core and the USB image on MAIN's thread
+    cosim_shm = None
+    if args.cosim and os.environ.get("CDJ_COSIM_FAST", "0") != "0":
+        cosim_shm = str(TEMP / f"vm-cosim-{PORT}.shm")
+        os.environ.setdefault("CDJ_C6727_SYNC", "1")
+        os.environ.setdefault("CDJ_USB_SYNC", "1")
     env = qemu_environment()
     for rate, variable in ((args.sd_read_bps, "CDJ_SD_READ_BPS"),
                            (args.usb_read_bps, "CDJ_USB_READ_BPS")):
@@ -774,6 +780,7 @@ def main() -> int:
                  # the board's own 300 ms never spans one.
                  CDJ_PANEL_HOLD_MS=os.environ.get("CDJ_PANEL_HOLD_MS", "3300"),
                  CDJ_PANEL_KEYS=keys,
+                 CDJ_COSIM_SHM=cosim_shm or "",
                  CDJ_PANEL_FRAME=os.environ.get(
                      "CDJ_PANEL_FRAME",
                      "00000000000000000000000000000000000400000000"
@@ -895,6 +902,7 @@ def main() -> int:
                 "--env", f"BFIN_MAIN_LINK=127.0.0.1:{PORT}",
                 *(["--env", f"BFIN_COSIM=127.0.0.1:{PORT + 5}",
                    "--env", f"BFIN_COSIM_QUANTUM_US={args.cosim_quantum_us}",
+                   *(["--env", f"BFIN_COSIM_SHM={cosim_shm}"] if cosim_shm else []),
                    # The 200-byte reads are the GUI draining the line after
                    # each record (0xb7ef40: it re-arms while bytes keep
                    # coming and stops when the DMA count stands still).  A

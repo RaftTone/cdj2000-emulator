@@ -738,6 +738,11 @@ still have it.
     arguments), so every register and memory is as at power-on, while the guest time, the socket and the flash's
     contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
     since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".
+20. `34-gdb-17.2-cosim-shared-memory.patch`: `BFIN_COSIM_SHM=<path>` maps the memory MAIN shares
+    (`emulator/qemu/cdj_cosim_shm.h`; the patch carries a copy, `tests/test_cosim_shm.py` keeps them equal) and puts
+    the messages of patch 14 there, leaving the socket to wake a board that sleeps. The same messages at the same
+    guest times, so the same run. Off by default. See RUNNING.md, "Faster, repeatable runs".
+
 21. `35-gdb-17.2-cosim-parked-step.patch`: a parked core stays parked across the co-simulation's steps until its next
     event. A step used to end an IDLE early, at whatever guest time the two hosts' schedules put it (the PLL relock
     at boot, 5 ms, was over after 50 us), so two runs of one input were not the same.

@@ -44,6 +44,10 @@
  * begin at guest time 0.  Without -S it waits for the GUI at its first step.
  * If the GUI goes away the co-simulation ends and MAIN runs on alone.
  *
+ * CDJ_COSIM_SHM=<path> puts the same messages into memory both programs share
+ * (cdj_cosim_shm.h) and leaves the socket to wake a board that sleeps.  A GUI
+ * that does not know it says HELLO without a payload and gets the socket.
+ *
  * Copyright (C) 2026 LycheeAPPF
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -97,6 +101,9 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
 enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4,
        COSIM_RESET = 5 };
 enum { CUT_REQUESTS = 1, CUT_RECORDS = 2 };
+#include "cdj_cosim_shm.h"
+
+enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4 };
 #define COSIM_HEADER        20
 #define COSIM_PAYLOAD_MAX   8192
 #define COSIM_WAIT_NOTE_S   10          /* say so when the GUI is this slow */
@@ -131,6 +138,9 @@ static struct {
     unsigned cut_ways;                  /* CDJ_LINK_CUT */
     int64_t cut_from, cut_to;
     uint64_t cut_lost;
+    CdjCosimShm *shm;                   /* NULL: everything on the socket */
+    const char *shm_path;
+    int64_t spin;                       /* ns to look before sleeping */
 } cs = { .listen_fd = -1, .fd = -1 };
 
 bool cdj_cosim_active(void)
@@ -203,9 +213,15 @@ static void cosim_send(unsigned type, int64_t t, const uint8_t *payload,
     }
     stq_le_p(header + 8, t);
     stl_le_p(header + 16, len);
-    cosim_write(header, sizeof(header));
-    if (len) {
-        cosim_write(payload, len);
+    if (!cs.shm) {
+        cosim_write(header, sizeof(header));
+        if (len) {
+            cosim_write(payload, len);
+        }
+    } else if (!cdj_cosim_shm_put(&cs.shm->side[0], header, sizeof(header))
+               || !cdj_cosim_shm_put(&cs.shm->side[0], payload, len)) {
+        cosim_lost("the GUI takes no records");
+        return;
     }
     if (t > cs.reported) {
         cs.reported = t;
@@ -299,6 +315,21 @@ static void cosim_parse(void)
 /* Everything the GUI has sent so far, without waiting.  False if it is gone. */
 static bool cosim_drain(void)
 {
+    if (cs.shm) {
+        /* in this order: see cdj_cosim_shm_get */
+        int64_t promise = atomic_load(&cs.shm->side[1].promise);
+
+        size_t got;
+
+        while (cs.active && (got = cdj_cosim_shm_get(&cs.shm->side[1], cs.in + cs.in_len,
+                                                     sizeof(cs.in) - cs.in_len)) > 0) {
+            cs.in_len += got;
+            cosim_parse();
+        }
+        cs.peer = MAX(cs.peer, atomic_load(&cs.shm->side[1].time));
+        cs.peer_promise = MAX(cs.peer_promise, promise);
+        return cs.active;
+    }
     while (cs.active) {
         ssize_t got;
 
@@ -354,10 +385,30 @@ static void cosim_census(int64_t now)
             cs.wait_wall_ns / 1e9, cs.records, cs.requests, cs.peer / 1e9);
 }
 
+/* The GUI's HELLO, before anything is sent: a payload says it has mapped the
+   shared memory. */
+static bool cosim_gui_has_shm(int fd)
+{
+    uint8_t hello[COSIM_HEADER + 1];
+
+    return recv(fd, hello, COSIM_HEADER, MSG_WAITALL) == COSIM_HEADER
+        && ldl_le_p(hello + 16) == 1
+        && recv(fd, hello + COSIM_HEADER, 1, MSG_WAITALL) == 1;
+}
+
 static void cosim_connected(int fd)
 {
     int one = 1;
 
+    if (cs.shm) {
+        if (!cosim_gui_has_shm(fd)) {
+            warn_report("cdj2000-cosim: the GUI does not use %s; everything goes over the socket",
+                        cs.shm_path);
+            munmap(cs.shm, sizeof(*cs.shm));
+            cs.shm = NULL;
+        }
+        unlink(cs.shm_path);
+    }
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     qemu_set_fd_handler(cs.listen_fd, NULL, NULL, NULL);
     close(cs.listen_fd);
@@ -367,7 +418,9 @@ static void cosim_connected(int fd)
     cs.epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     cs.peer = cs.reported = cs.peer_promise = cs.promised = 0;
     cs.census_next = cs.census_every;
-    cosim_send(COSIM_HELLO, 0, NULL, 0);
+    if (!cs.shm) {
+        cosim_send(COSIM_HELLO, 0, NULL, 0);
+    }
     timer_mod(cs.timer, cs.epoch + cs.quantum / 2);
     fprintf(stderr, "cdj2000-cosim: the GUI is on, guest time 0 = virtual "
             "%.6f s, quantum %" PRId64 " us\n", cs.epoch / 1e9,
@@ -443,8 +496,13 @@ static void cosim_report(int64_t now, int64_t promise)
 {
     uint8_t payload[8];
 
-    stq_le_p(payload, promise);
-    cosim_send(COSIM_TIME, now, payload, sizeof(payload));
+    if (cs.shm) {
+        cdj_cosim_shm_tell(cs.shm, 0, cs.fd, now, promise);
+        cs.reported = MAX(cs.reported, now);
+    } else {
+        stq_le_p(payload, promise);
+        cosim_send(COSIM_TIME, now, payload, sizeof(payload));
+    }
     cs.promised = promise;
 }
 
@@ -480,6 +538,7 @@ static void cosim_step(void *opaque)
     }
     while (cs.active && now >= cs.peer_promise + cs.quantum) {
         struct pollfd wait = { .fd = cs.fd, .events = POLLIN };
+        int woke;
 
         promise = cosim_promise(now);
         if (cs.reported != now || promise != cs.promised) {
@@ -489,7 +548,13 @@ static void cosim_step(void *opaque)
             wall = cosim_wall_ns();
             cs.waits++;
         }
-        if (poll(&wait, 1, 1000) == 0) {
+        woke = cs.shm ? cdj_cosim_shm_wait(cs.shm, 0, cs.fd, now - cs.quantum, now - cs.quantum / 2, cs.spin)
+                      : poll(&wait, 1, 1000);
+        if (woke < 0 && cs.shm) {
+            cosim_lost("the GUI closed the link");
+            return;
+        }
+        if (woke == 0) {
             int64_t waited = cosim_wall_ns() - wall;
 
             if (waited / NANOSECONDS_PER_SECOND >= noted + COSIM_WAIT_NOTE_S) {
@@ -557,6 +622,8 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     const char *spec = getenv("CDJ_COSIM");
     const char *quantum = getenv("CDJ_COSIM_QUANTUM_US");
     const char *census = getenv("CDJ_COSIM_CENSUS");
+    const char *shm = getenv("CDJ_COSIM_SHM");
+    const char *spin = getenv("CDJ_COSIM_SPIN_US");
     struct sockaddr_in address = { .sin_family = AF_INET };
     int one = 1;
 
@@ -589,6 +656,15 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
         error_report("cdj2000-cosim: cannot listen on 127.0.0.1:%u: %s",
                      cs.port, strerror(errno));
         exit(1);
+    }
+    if (shm && *shm) {
+        cs.shm = cdj_cosim_shm_map(shm, true);
+        if (!cs.shm) {
+            error_report("cdj2000-cosim: cannot make %s: %s", shm, strerror(errno));
+            exit(1);
+        }
+        cs.shm_path = shm;
+        cs.spin = (spin && *spin ? strtoll(spin, NULL, 0) : CDJ_COSIM_SPIN_US) * SCALE_US;
     }
     cs.active = true;
     qemu_set_fd_handler(cs.listen_fd, cosim_accept_ready, NULL, NULL);

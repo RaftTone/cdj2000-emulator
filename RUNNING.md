@@ -198,6 +198,33 @@ Useful flags: `--frames DIR --frame-every 2` samples the screen on a fixed grid,
 and `--no-peer` switches off the canned MAIN answers so that what appears on
 screen came from the machine rather than from a file.
 
+## Faster, repeatable runs
+
+```sh
+CDJ_COSIM_FAST=1 python -m tools.cdj_main.boot_vm --cosim ...
+```
+
+`boot_vm --cosim`, and everything that starts it (`cosim_scenario`), takes this
+switch. It is off by default. It sets three things, which can also be set alone:
+
+| variable | does |
+|---|---|
+| `CDJ_COSIM_SHM`, `BFIN_COSIM_SHM` | (`boot_vm` picks the path) the two boards tell each other their time and pass their frames in shared memory; the socket only wakes a board that sleeps. What is said, and at what guest time, does not change. A simulator without patch 34 is noticed and served over the socket. |
+| `CDJ_C6727_SYNC=1` | the real DSP core runs on MAIN's thread, a 100 us chunk at a time from the virtual clock, instead of on its own. It is then from 50 us behind to 50 us ahead of MAIN; on its thread it is up to 100 us behind, wherever the host puts it. `CDJ_C6727_SLACK_US` has nothing to do in this mode. Needs `-icount`. |
+| `CDJ_USB_SYNC=1` | a read of the stick's image is waited for on the spot, as the SD card's model always does, instead of landing at the guest time the host's disk is done. `CDJ_USB_READ_BPS` works as before. A passed-through USB device is not affected. |
+
+Without the last two, two runs of one input are not the same run: the DSP and
+the stick answer when the host gets to it. With them the same input gives the
+same log, interrupts, link traffic, audio and frames, byte for byte (checked
+over 60 and 72 guest seconds with a track playing), as long as the input itself
+comes at guest times (`CDJ_PANEL_KEYS`, `CDJ_MAIN_POKE_AT`), and up to where the
+shorter run ends: a run is still stopped at a host time.
+A key sent over the panel's socket arrives when the host sends it.
+
+`CDJ_COSIM_SPIN_US` / `BFIN_COSIM_SPIN_US` (20, a guess: about what a sleep and
+a wake-up cost) is how long a board looks for the other one's time before it
+sleeps.
+
 ## Dense frames, for an animation
 
 `--frames` samples the live frame on a wall-clock tick (2 s by default): enough for before and after, far too
