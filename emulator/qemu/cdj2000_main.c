@@ -1631,6 +1631,32 @@ static void cdj_dmac_usbh_done(void *opaque, unsigned index, uint32_t nr_bytes)
     }
 }
 
+/*
+ * The CPU's reset stops the DMAC as well (SH7764: DMAOR and every CHCR go to
+ * 0).  A panel exchange left in flight otherwise completed into the restarted
+ * MAIN; its handler (0x42470b2) sets the port bit the link task waits on to go
+ * low, and MAIN gave the GUI up after 10 s.
+ */
+static void cdj_dmac_reset(void *opaque)
+{
+    CdjDmacState *dmac = opaque;
+    unsigned i;
+
+    timer_del(dmac->panel_timer);
+    dmac->dmaor = 0;
+    memset(dmac->channel, 0, sizeof(dmac->channel));
+    dmac->panel_rx_pending = dmac->panel_tx_pending = false;
+    dmac->sdhi_dma_pending = dmac->dsp_dma_pending = false;
+    dmac->dma5_pending = dmac->usbh_dma_pending = false;
+    qemu_set_irq(dmac->sdhi_dma_irq, 0);
+    qemu_set_irq(dmac->dsp_dma_irq, 0);
+    for (i = 0; i < DMAC_CHANNELS; i++) {
+        if (dmac->channel_irq[i]) {
+            qemu_set_irq(dmac->channel_irq[i], 0);
+        }
+    }
+}
+
 static CdjDmacState *cdj_dmac_init(MemoryRegion *system, qemu_irq panel_rx,
                                    qemu_irq panel_tx, qemu_irq sdhi_dma,
                                    qemu_irq dsp_dma, qemu_irq dma5,
@@ -1665,6 +1691,7 @@ static CdjDmacState *cdj_dmac_init(MemoryRegion *system, qemu_irq panel_rx,
                              &dmac->iomem, 0, DMAC_SIZE);
     memory_region_add_subregion_overlap(system, P4ADDR(DMAC_BASE),
                                         &dmac->iomem_p4, 1);
+    qemu_register_reset(cdj_dmac_reset, dmac);
     return dmac;
 }
 
