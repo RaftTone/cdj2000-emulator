@@ -6,6 +6,7 @@
 #include "qemu/osdep.h"
 #include "cdj_dsp_host.h"
 #include "cdj_dsp_pace.h"
+#include "cdj_stress.h"
 #include "exec/icount.h"
 #include "qemu/main-loop.h"
 #include "qemu/error-report.h"
@@ -495,6 +496,7 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
     g_autofree char *slack_var = g_strdup_printf("CDJ_%s_SLACK_US", env_prefix);
     g_autofree char *lag_var = g_strdup_printf("CDJ_%s_LAG_US", env_prefix);
     const char *slack, *lag = getenv(lag_var);
+    uint64_t lag_us = 0;
 
     h->name = name;
     h->enabled = !(on && !strcmp(on, "0"));
@@ -524,7 +526,11 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
                     "core is not held to the virtual clock", name, slack_var);
         h->slack_ns = 0;
     }
-    h->lag_ns = lag ? strtoull(lag, NULL, 0) * 1000 : 0;
+    if (lag && (!cdj_stress_u64(lag, &lag_us) || lag_us > INT32_MAX)) {
+        error_report("%s: not a number of microseconds: '%s'", lag_var, lag);
+        exit(1);
+    }
+    h->lag_ns = lag_us * 1000;
     if (h->lag_ns && h->slack_ns && h->slack_ns < h->lag_ns + CHUNK_NS) {
         warn_report("%s: %s raised to %s + %d us", name, slack_var, lag_var,
                     CHUNK_NS / 1000);
