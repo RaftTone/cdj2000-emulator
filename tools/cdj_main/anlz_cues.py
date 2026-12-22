@@ -112,12 +112,12 @@ def tags_of(data: bytes):
     """(fourcc, header length, whole tag) for every tag of an ANLZ file; ValueError on a file that does not add up."""
     if data[:4] != b"PMAI":
         raise ValueError("not an ANLZ file")
-    at, end = struct.unpack(">II", data[4:12])
+    at, end = struct.unpack_from(">II", data, 4)
     if end != len(data):
         raise ValueError("file length %d, header says %d" % (len(data), end))
     while at < end:
-        fourcc, header, length = struct.unpack(">4sII", data[at:at + 12])
-        if length < header or at + length > end:
+        fourcc, header, length = struct.unpack_from(">4sII", data, at)
+        if not 12 <= header <= length or at + length > end:
             raise ValueError("tag %r at %#x runs past the file" % (fourcc, at))
         yield fourcc, header, data[at:at + length]
         at += length
@@ -186,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         for file in files:
             try:
                 lists = read_cues(file.read_bytes())
-            except ValueError as error:
+            except (ValueError, struct.error, IndexError) as error:     # the last two: an entry cut short
                 print("%s: %s" % (file, error))
                 continue
             if any(lists.values()):

@@ -72,6 +72,17 @@ def test_a_file_that_does_not_add_up_is_refused():
         anlz_cues.read_cues(b"XXXX" + good[4:])
 
 
+def test_a_damaged_file_is_named_and_the_others_are_still_listed(tmp_path, capsys):
+    good = anlz_cues.anlz_file(anlz_cues.cue_tags(HOT, COLOURS)[1])
+    (tmp_path / "ANLZ0000.DAT").write_bytes(anlz_cues.anlz_file([b"PCOB" + bytes(8)]))     # used to loop for ever
+    (tmp_path / "ANLZ0001.EXT").write_bytes(
+        anlz_cues.anlz_file([anlz_cues.tag(b"PCO2", b"\0\0\0\1\0\1\0\0", b"PCP2" + bytes(8))]))     # a cut entry
+    (tmp_path / "ANLZ0002.EXT").write_bytes(good)
+    assert anlz_cues.main([str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "ANLZ0000.DAT: tag" in out and "ANLZ0001.EXT: " in out and "1 file(s) with cues" in out
+
+
 def test_the_dump_lists_the_cues(tmp_path, capsys):
     (tmp_path / "ANLZ0000.EXT").write_bytes(anlz_cues.anlz_file(anlz_cues.cue_tags(HOT, COLOURS)[1]))
     assert anlz_cues.main([str(tmp_path)]) == 0
