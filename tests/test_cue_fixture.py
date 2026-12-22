@@ -2,6 +2,7 @@
 """cue_fixture: the synthetic card carries the grid, key and coloured cues the spec says, and is reproducible."""
 
 import hashlib
+import shutil
 import struct
 import wave
 
@@ -132,6 +133,22 @@ def test_the_image_holds_the_files_and_a_rebuild_is_identical(built, tmp_path):
     assert tree_hash(tmp_path / "b/stick") == tree_hash(out / "stick")
 
 
+def test_noise_marks_every_sample_and_mp3_is_what_the_export_says(tmp_path):
+    base = {"bpm": 120, "first_downbeat": 0, "bars": 2, "noise": 0.1}
+    tracks = [dict(base, title="Marked")] + ([dict(base, title="Lossy", mp3=320)] if shutil.which("ffmpeg") else [])
+    cf.build(cf.check_spec({"tracks": tracks}), tmp_path)
+    with wave.open(str(next(tmp_path.rglob("01 Marked.wav")))) as w:
+        pcm = np.frombuffer(w.readframes(w.getnframes()), "<i2").reshape(-1, 2)
+    assert (pcm[:, 0] != pcm[:, 1]).mean() > 0.99
+    pairs = pcm.view("<u4").ravel()[:-1].astype(np.uint64) << np.uint64(32) | pcm.view("<u4").ravel()[1:]
+    assert len(np.unique(pairs)) == len(pairs)            # two samples name the place
+    if len(tracks) == 2:
+        db = Database.from_file(tmp_path / "stick/PIONEER/rekordbox/export.pdb")
+        track = {t.title: t for t in db.tracks}["Lossy"]
+        assert track.bitrate == 320 and track.file_path.endswith("/02 Lossy.mp3")
+        assert next(tmp_path.rglob("02 Lossy.mp3")).stat().st_size and not list(tmp_path.rglob("02 Lossy.wav"))
+
+
 def test_the_built_in_spec_is_valid_and_every_cue_is_inside_its_track():
     spec = cf.check_spec(cf.DEFAULT_SPEC)
     for track in spec["tracks"]:
@@ -146,7 +163,7 @@ def test_the_built_in_spec_is_valid_and_every_cue_is_inside_its_track():
     {"bars": 0}, {"bpm": 10}, {"hot_cues": [1] * 9}, {"memory_cues": [{"bar": 99}]},
     {"memory_cues": [{"bar": 1, "colour": "Mauve"}]}, {"memory_cues": [{"bar": 1, "colour": 9}]},
     {"hot_cues": [{"bar": 1, "rgb": "12"}]}, {"memory_cues": [{"bar": 1, "loop_beats": 3}]},
-    {"memory_cues": [{"bar": 1, "beat": 5}]}])
+    {"memory_cues": [{"bar": 1, "beat": 5}]}, {"noise": 2}, {"mp3": 100}])
 def test_a_bad_spec_says_so(change):
     track = dict(SPEC["tracks"][1], **change)
     with pytest.raises(cf.SpecError):

@@ -3,10 +3,10 @@
     python -m tools.cdj_main.cue_fixture --out runs/cards/cuefix [--spec tracks.json]
     python -m tools.cdj_main.cue_fixture --print-spec > tracks.json
 
-Nothing here needs rekordbox, a stick or ffmpeg, and nothing is third-party music.  For each track of the spec it writes
+Nothing here needs rekordbox, a stick or (without `mp3`) ffmpeg, and nothing is third-party music.  For each track of the spec it writes
 what a rekordbox 6 / 7 export of such a track holds:
 
-* the audio, a 16-bit stereo WAV whose beats are exact: a 55 Hz kick on every beat, a 1.5 kHz click on every downbeat,
+* the audio, a 16-bit stereo WAV (or an MP3) whose beats are exact: a 55 Hz kick on every beat, a 1.5 kHz click on every downbeat,
   an 880 Hz tone on the first beat of every 8-bar phrase, silence before the first downbeat;
 * `PIONEER/rekordbox/export.pdb` (rb_card's way: rekordbox-pdb's one-song export with its song deleted and ours added),
   with title, key, BPM and the playlist;
@@ -30,6 +30,9 @@ A cue is a bar (its first beat), `[bar, beat]` or an object with `bar`, `beat` (
 and beats count from 1), `comment`, and `loop_beats` (a power of two: 4, 1, 0.5 ...) for a loop.  A memory cue's `colour` is a
 name (none, Pink, Red, Orange, Yellow, Green, Aqua, Blue, Purple) or its id 0..8.  A hot cue's colour is `rgb`
 ("RRGGBB", default none) and `code` (0..62, default 0); the hot cues are A, B ... in list order, at most 8.
+A track may have `noise` (0 up to 1, default 0): white noise of that amplitude, different left and right and the same
+at every build, so that any few samples of the output say where in the track they are; and `mp3` (kbit/s, default a WAV),
+which needs ffmpeg with libmp3lame and is only as reproducible as that encoder.
 
 Credit: the spec, the grid arithmetic and the audio recipe are FilHouston's test stick builder
 (scripts/media/make_test_stick.py in Stijn Jacobs' cdj-nxs2-qemu, GPL-2.0-or-later), which builds the stick through
@@ -159,6 +162,12 @@ def check_spec(spec: dict) -> dict:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
                 raise SpecError("%s: %s must be a number from %g to %g" % (track["title"], name, low, high))
             track[name] = float(value)
+        noise, mp3 = raw.get("noise", 0), raw.get("mp3")
+        if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0 <= noise <= 1:
+            raise SpecError("%s: noise must be a number from 0 to 1" % track["title"])
+        if mp3 not in (None, 128, 192, 256, 320):
+            raise SpecError("%s: mp3 must be 128, 192, 256 or 320" % track["title"])
+        track.update(noise=noise, mp3=mp3)
         bars = raw.get("bars")
         if isinstance(bars, bool) or not isinstance(bars, int) or bars < 1:
             raise SpecError("%s: bars must be a whole number from 1 up" % track["title"])
@@ -207,8 +216,16 @@ def render_audio(track: dict) -> np.ndarray:
     return np.clip(samples, -1, 1)
 
 
+def add_noise(samples: np.ndarray, level: float, seed: int) -> np.ndarray:
+    """Stereo: SAMPLES on both sides plus each side's own noise (RandomState: a stream numpy promises to keep)."""
+    noise = np.random.RandomState(seed).uniform(-level, level, (len(samples), 2))
+    return np.clip(samples[:, None] + noise, -1, 1)
+
+
 def write_wav(path: Path, samples: np.ndarray) -> None:
-    pcm = np.repeat((samples * 32767).astype("<i2"), 2)
+    pcm = (samples * 32767).astype("<i2")
+    if pcm.ndim == 1:
+        pcm = np.repeat(pcm, 2)
     with wave.open(str(path), "wb") as out:
         out.setnchannels(2)
         out.setsampwidth(2)
@@ -273,12 +290,19 @@ def build(spec: dict, out: Path) -> Path:
         delete_all_rows(editor, table)
     ids = []
     for number, track in enumerate(spec["tracks"], start=1):
-        filename = safe("%02d %s.wav" % (number, track["title"]), "track.wav")
+        kind = "mp3" if track["mp3"] else "wav"
+        filename = safe("%02d %s.%s" % (number, track["title"], kind), "track." + kind)
         card_path = "/Contents/%s/%s/%s" % (ARTIST, ALBUM, filename)
         samples = render_audio(track)
+        if track["noise"]:
+            samples = add_noise(samples, track["noise"], number)
         destination = stick / card_path.lstrip("/")
         destination.parent.mkdir(parents=True, exist_ok=True)
-        write_wav(destination, samples)
+        write_wav(destination.with_suffix(".wav"), samples)
+        if track["mp3"]:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(destination.with_suffix(".wav")), "-c:a", "libmp3lame",
+                            "-b:a", "%dk" % track["mp3"], "-map_metadata", "-1", str(destination)], check=True)
+            destination.with_suffix(".wav").unlink()
         folder = anlz_dir(card_path)
         (stick / folder.lstrip("/")).mkdir(parents=True, exist_ok=True)
         stem = free_stem(stick / folder.lstrip("/"))
@@ -288,7 +312,7 @@ def build(spec: dict, out: Path) -> Path:
             title=track["title"], file_path=card_path, filename=filename, artist=ARTIST, album=ALBUM,
             genre="Test", key=track["key"] or None, analyze_path="%s/%s.DAT" % (folder, stem),
             date_added=ADDED, tempo=int(round(track["bpm"] * 100)), duration=int(track_length(track)),
-            bitrate=1411, sample_rate=RATE, sample_depth=16, file_size=destination.stat().st_size,
+            bitrate=track["mp3"] or 1411, sample_rate=RATE, sample_depth=16, file_size=destination.stat().st_size,
             track_number=number))
     playlist = editor.create_playlist(spec["playlist"])
     for track_id in ids:
