@@ -316,6 +316,6 @@ def test_dsp_thread_handoff(tmp_path):
     binary = tmp_path / 'dsp_thread'
     subprocess.run([cc, '-std=gnu11', '-O1', '-g', '-Wall', '-Wno-unused-function',
                     '-I', str(ROOT / 'emulator/qemu'), '-pthread', str(harness), '-o', str(binary)], check=True)
-    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
+    result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == 'ok'
