@@ -181,12 +181,25 @@ extern struct c66x_mstall {
     uint32_t rd, wr;
     uint64_t pending;           /* cycles to freeze at the next boundary */
     uint64_t reads, writes, cycles;
+    c66x_mem_wait_fn wait;      /* 22.12.2026: in place of rd and wr */
+    void *opaque;
 } c66x_mstall;
 #define MSTALL(ea, write) do {                                             \
         if (__builtin_expect((uint32_t)((ea) - c66x_mstall.lo) < c66x_mstall.span, 0)) { \
-            c66x_mstall.pending += (write) ? c66x_mstall.wr : c66x_mstall.rd;     \
+            c66x_mstall.pending += c66x_mstall.wait                        \
+                ? c66x_mstall.wait(c66x_mstall.opaque, (ea), (write))      \
+                : (write) ? c66x_mstall.wr : c66x_mstall.rd;               \
             if (write) c66x_mstall.writes++; else c66x_mstall.reads++;     \
         }                                                                  \
+    } while (0)
+
+/* Local change (cdj2000-emulator, 22.12.2026): c66x_set_l1p. */
+extern int c66x_l1p_on;
+extern uint32_t c66x_l1p_line;  /* the line being fetched from */
+void l1p_enter(c66x_core *c, uint32_t pc);
+#define L1P_FETCH(c, pc) do {                                              \
+        if (__builtin_expect(c66x_l1p_on, 0) && ((pc) & ~31u) != c66x_l1p_line) \
+            l1p_enter(c, pc);                                              \
     } while (0)
 
 /* Local change (cdj2000-emulator, 12.12.2026): c66x_check_write_ports. */

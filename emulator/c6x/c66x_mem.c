@@ -8,6 +8,28 @@
 /* memory                                                                    */
 
 
+/* Local change (cdj2000-emulator, 22.12.2026): c66x_set_l1p. File state, not
+ * in the core: the JIT modules are built against its layout. */
+int c66x_l1p_on;
+uint32_t c66x_l1p_line;
+static struct {
+    unsigned ahead;
+    int stale;
+    c66x_l1p_fill_fn fill;
+    void *opaque;
+    uint32_t tag[C66X_L1P_LINES];       /* the line's address | 1 */
+    uint8_t data[C66X_L1P_LINES][32];   /* as filled */
+    c66x_l1p_stats st;
+} l1p;
+
+#define L1P_SET(a) ((a) >> 5 & (C66X_L1P_LINES - 1))
+
+/* The words the core runs from line a, NULL: what memory holds. */
+static const uint8_t *l1p_words(uint32_t a)
+{
+    return l1p.stale && l1p.tag[L1P_SET(a)] == (a | 1) ? l1p.data[L1P_SET(a)] : NULL;
+}
+
 void invalidate_code(c66x_core *c, uint32_t a, uint32_t n)
 {
     /* Every mapping of the same host bytes: L2 is mapped at two addresses. */
@@ -28,7 +50,7 @@ void invalidate_code(c66x_core *c, uint32_t a, uint32_t n)
                     continue;
                 }
                 fpblk *b = pg[f & ((1u << (FP_PAGE_SHIFT - 5)) - 1)];
-                if (b && b->valid) {
+                if (b && b->valid && !l1p_words(r->base + (f << 5))) {
                     b->valid = 0;
                     for (int k = 0; k < 16; k++)
                         b->insn[k].pk_n = 0;
@@ -39,6 +61,81 @@ void invalidate_code(c66x_core *c, uint32_t a, uint32_t n)
             }
         }
     }
+}
+
+/* Line of set s leaves the cache. What was decoded from it goes too if memory
+ * has other words by now (a store to a resident line kept the decode). */
+static void l1p_drop(c66x_core *c, unsigned s)
+{
+    uint32_t a = l1p.tag[s] & ~31u;
+    const uint8_t *p = l1p.tag[s] && l1p.stale ? ram_ptr(c, a, 32) : NULL;
+
+    l1p.tag[s] = 0;
+    if (p && memcmp(p, l1p.data[s], 32))
+        invalidate_code(c, a, 32);
+}
+
+void l1p_enter(c66x_core *c, uint32_t pc)
+{
+    uint32_t line = pc & ~31u;
+    unsigned n = 0;
+
+    c66x_l1p_line = line;
+    l1p.st.fetches++;
+    for (unsigned k = 0; k <= l1p.ahead; k++) {
+        uint32_t a = line + 32 * k, victim;
+        unsigned s = L1P_SET(a);
+        const uint8_t *p;
+
+        if (l1p.tag[s] == (a | 1)) {
+            if (!k && l1p.stale && (p = ram_ptr(c, a, 32)) && memcmp(p, l1p.data[s], 32)
+                && l1p.st.stale++ < 32)
+                fprintf(stderr, "c6x: stale program-cache line 0x%08x runs, cycle %llu\n",
+                        a, (unsigned long long)c->cycle);
+            continue;
+        }
+        if (!ram_ptr(c, a, 32))
+            continue;
+        victim = l1p.tag[s] & ~31u;
+        l1p_drop(c, s);
+        memcpy(l1p.data[s], ram_ptr(c, a, 32), 32);
+        l1p.tag[s] = a | 1;
+        l1p.st.fills++;
+        n += l1p.fill(l1p.opaque, a, victim);
+    }
+    /* A freeze, as for a cross-path stall: writes in flight land later too. */
+    l1p.st.cycles += n;
+    c->wq_base -= n;
+    c->cycle += n;
+}
+
+void c66x_set_l1p(c66x_core *c, unsigned ahead, int stale,
+                  c66x_l1p_fill_fn fill, void *opaque)
+{
+    (void)c;
+    memset(&l1p, 0, sizeof l1p);
+    l1p.ahead = ahead < 1 ? 1 : ahead > 4 ? 4 : ahead;
+    l1p.stale = stale;
+    l1p.fill = fill;
+    l1p.opaque = opaque;
+    c66x_l1p_line = 1;                  /* no line */
+    c66x_l1p_on = fill != NULL;
+}
+
+void c66x_l1p_invalidate(c66x_core *c, uint32_t addr, uint32_t len)
+{
+    for (unsigned s = 0; s < C66X_L1P_LINES; s++) {
+        uint32_t a = l1p.tag[s] & ~31u;
+        if (l1p.tag[s] && (!len || (a + 32 > addr && a < (uint64_t)addr + len)))
+            l1p_drop(c, s);
+    }
+    c66x_l1p_line = 1;
+}
+
+void c66x_get_l1p(const c66x_core *c, c66x_l1p_stats *out)
+{
+    (void)c;
+    *out = l1p.st;
 }
 
 static void idle_dma_store(c66x_core *c, uint32_t addr, uint32_t len);
@@ -90,6 +187,20 @@ void c66x_set_mem_stall(c66x_core *c, uint32_t lo, uint32_t hi,
         c66x_mstall.rd = rd;
         c66x_mstall.wr = wr;
     }
+}
+
+void c66x_set_mem_wait(c66x_core *c, uint32_t lo, uint32_t hi,
+                       c66x_mem_wait_fn fn, void *opaque)
+{
+    c66x_set_mem_stall(c, lo, hi, fn != NULL, 0);
+    c66x_mstall.wait = fn;
+    c66x_mstall.opaque = opaque;
+}
+
+void c66x_add_stall(c66x_core *c, uint64_t n)
+{
+    (void)c;
+    c66x_mstall.pending += n;
 }
 
 void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out)
@@ -734,7 +845,9 @@ static void classify(c66x_insn *in)
 static int fp_reader(void *opaque, uint32_t fp_addr, uint8_t fp[32])
 {
     c66x_core *c = opaque;
-    uint8_t *p = ram_ptr(c, fp_addr, 32);
+    const uint8_t *p = l1p_words(fp_addr);
+    if (!p)
+        p = ram_ptr(c, fp_addr, 32);
     if (!p)
         return -1;
     memcpy(fp, p, 32);

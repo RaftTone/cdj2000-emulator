@@ -40,6 +40,10 @@ def test_c66x_program_cache_watch(tmp_path):
     _run_core_stub(tmp_path, 'c66x-l1p')
 
 
+def test_c66x_program_cache(tmp_path):
+    _run_core_stub(tmp_path, 'c66x-l1p-cache')
+
+
 def test_c67x_lint(tmp_path):
     cc = _cc()
     binary = tmp_path / 'c67x-lint'

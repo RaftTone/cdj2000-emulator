@@ -307,6 +307,7 @@ static int fast_cycles(c66x_core *c, uint64_t end, c66x_stop *stop)
             if (__builtin_expect(c66x_nprobes != 0, 0) && probe_run(NULL, c->pc))
                 return FAST_HANDOFF;
             uint32_t pc = c->pc;
+            L1P_FETCH(c, pc);           /* may drop decoded packets: before the lookup */
             const pkc_ent *pe = &c->pkc[PKC_SLOT(pc)];
             if (pe->pc != pc || !pe->first)
                 return FAST_HANDOFF;
@@ -745,6 +746,7 @@ c66x_stop c66x_step(c66x_core *c, uint64_t budget, uint64_t *executed)
                 continue;
             }
             uint32_t next;
+            L1P_FETCH(c, c->pc);
             int err = gather_packet(c, c->pc, pm, &npm, &next);
             if (err) {
                 stop = err;

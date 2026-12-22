@@ -84,6 +84,18 @@ strict C67x+):
 - `c66x_irq_after_branch(core, on)`: on, the general loop takes a pending interrupt as soon as no branch is in
   flight, ignoring `branch_block` (the five packets after a branch). Off by default.
 
+22.12.2026, `c66x.h`, `c66x_priv.h`, `c66x_mem.c`, `c66x_step.c` (the C672x's program cache):
+
+- `c66x_set_l1p(core, ahead, stale, fill, opaque)`: 1024 direct-mapped lines of 32 bytes with tags and the words
+  they were filled with. `L1P_FETCH` in `fast_cycles` and in the general loop looks a line up when the PC enters
+  another one, before the decoded packet is; a fill freezes the pipeline (`wq_base` back, `cycle` on) for the
+  cycles the callback returns. With `stale`, `invalidate_code` leaves a resident line's decode alone,
+  `fp_reader` decodes from the cached words, and `l1p_drop` drops the decode when the line leaves with other
+  words in memory. `c66x_l1p_invalidate` is the chip's software invalidation. Off, the cost is one test per
+  packet. Compiled code is not looked up. File state, as for the fetch watch.
+- `c66x_set_mem_wait(core, lo, hi, fn, opaque)`: `MSTALL` asks fn for each access's cycles in place of the two
+  constants; `c66x_add_stall(core, n)` freezes the pipeline for another bus master.
+
 JIT modules built by the upstream generator compile the upstream semantics; with these changes a
 module and the interpreter can differ on NaN and out-of-range conversions.
 

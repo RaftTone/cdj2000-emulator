@@ -134,6 +134,39 @@ typedef struct c66x_mem_stall_stats {
 } c66x_mem_stall_stats;
 void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out);
 
+/* Local change (cdj2000-emulator, 22.12.2026): wait states worked out per
+ * access. fn returns the cycles for one load (write 0) or store from or to
+ * [lo, hi], in place of the constants of c66x_set_mem_stall. NULL: off. */
+typedef unsigned (*c66x_mem_wait_fn)(void *opaque, uint32_t addr, int write);
+void c66x_set_mem_wait(c66x_core *c, uint32_t lo, uint32_t hi,
+                       c66x_mem_wait_fn fn, void *opaque);
+/* Freeze the pipeline n more cycles at the next cycle boundary: another bus
+ * master took the core's memory. */
+void c66x_add_stall(c66x_core *c, uint64_t n);
+
+/* Local change (cdj2000-emulator, 22.12.2026): the C672x's level-1 program
+ * cache, 32 KB direct mapped in lines of 32 bytes, one fetch packet
+ * (SPRS268E 2.5). Entering a fetch packet looks up its line and the ahead
+ * lines after it, which the fetch stages hold by then (1..4; at least 1, for
+ * an execute packet over two lines). A line that is not there is filled, and
+ * the pipeline freezes for the cycles fill returns (SPRU733A 4.4.3.1: results
+ * stay the same, only later). victim is the line it replaces, 0 if none.
+ * stale = 1: a line runs the words it was filled with, whatever is stored
+ * there later, until it is replaced or c66x_l1p_invalidate drops it. fill
+ * NULL: off (the default). Compiled (JIT) code is not looked up. One core per
+ * process. */
+#define C66X_L1P_LINES 1024
+typedef unsigned (*c66x_l1p_fill_fn)(void *opaque, uint32_t line, uint32_t victim);
+void c66x_set_l1p(c66x_core *c, unsigned ahead, int stale,
+                  c66x_l1p_fill_fn fill, void *opaque);
+void c66x_l1p_invalidate(c66x_core *c, uint32_t addr, uint32_t len);   /* len 0: all */
+typedef struct c66x_l1p_stats {
+    uint64_t fetches;           /* fetch packets entered */
+    uint64_t fills, cycles;
+    uint64_t stale;             /* ... entered while memory held other words */
+} c66x_l1p_stats;
+void c66x_get_l1p(const c66x_core *c, c66x_l1p_stats *out);
+
 /* Local change (cdj2000-emulator, 12.12.2026): by default a maskable
  * interrupt waits until five packets have passed since the last branch
  * (SPRU732 5.5.2). on = 1 takes it as soon as no branch is in flight
