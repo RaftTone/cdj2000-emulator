@@ -1,0 +1,29 @@
+--- a/target/sh4/helper.c
++++ b/target/sh4/helper.c
+@@ -23,6 +23,7 @@
+ #include "exec/cputlb.h"
+ #include "exec/page-protection.h"
+ #include "exec/target_page.h"
++#include "exec/translation-block.h"
+ #include "exec/log.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "qemu/plugin.h"
+@@ -806,8 +807,17 @@
+     if (interrupt_request & CPU_INTERRUPT_HARD) {
+         CPUSH4State *env = cpu_env(cs);
+ 
+-        /* Delay slots are indivisible, ignore interrupts */
++        /*
++         * Delay slots are indivisible, ignore interrupts -- until the slot
++         * is done: come back here then.  Chained blocks would run on with
++         * the interrupt pending until something else ends them, which under
++         * -icount is the next timer, up to 65535 instructions away.
++         */
+         if (env->flags & TB_FLAG_DELAY_SLOT_MASK) {
++            if (cs->cflags_next_tb == -1) {
++                cs->cflags_next_tb = cs->tcg_cflags;
++            }
++            cs->cflags_next_tb |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
+             return false;
+         }
+         /*

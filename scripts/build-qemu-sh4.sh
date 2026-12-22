@@ -67,7 +67,8 @@ set -- \
     "$REPO/patches/qemu-sh4-odd-fetch-address-error.patch" \
     "$REPO/patches/qemu-icount-mips.patch" \
     "$REPO/patches/qemu-icount-notify-expired.patch" \
-    "$REPO/patches/qemu-icount-mips-round.patch"
+    "$REPO/patches/qemu-icount-mips-round.patch" \
+    "$REPO/patches/qemu-sh4-delay-slot-irq.patch"
 applied=0
 index=0
 for patch in "$@"; do

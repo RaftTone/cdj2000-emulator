@@ -386,6 +386,10 @@ def test_other_timers_do_not_move_an_interrupt(mips):
                 time.sleep(.001)
             seen.setdefault(period, []).append((request('readl 0x04002000'), request('readl 0x04002004')))
     assert not {p: at for p, at in seen.items() if at[0] != at[1]}
+    # qemu-sh4-delay-slot-irq.patch: one that comes in the loop's delay slot is taken right after it, not when the
+    # instruction budget ends (16383 loops later). A tick is at most 5 loops.
+    loops = [at[0][0] for at in seen.values()]
+    assert max(loops) - min(loops) < 5 * len(loops), loops
 
 
 def test_icount_mips_refuses_a_bad_rate():

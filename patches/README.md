@@ -19,6 +19,7 @@ licence of each.
 | `qemu-icount-mips.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-notify-expired.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-mips-round.patch` | QEMU 11.x, after the MIPS patch | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-delay-slot-irq.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -176,6 +177,13 @@ those ends are the host's (a co-simulation step, a timer on the host's clock).
 At 1000 / 2^N MIPS a time is always whole and nothing changes. The same test
 file compares an interrupt's instruction with and without another timer just
 before it, at 173 MIPS.
+
+`qemu-sh4-delay-slot-irq.patch`: an interrupt that came in a branch's delay
+slot was declined, as it must be, and then not looked at again until something
+left the chained blocks: under `-icount` the end of the budget, up to 65535
+instructions later and with `--cosim` at a place the host picks. Some 950 a
+guest second came late that way. The slot's block now goes back to the loop,
+and the interrupt is taken right after it. The same test file covers it.
 
 `qemu-icount-notify-expired.patch`: under `-icount` the vCPU thread runs the
 virtual clock's timers itself, and before each of them it also woke every other
