@@ -12,6 +12,8 @@
 #include "qemu/bswap.h"
 #include "qemu/units.h"
 #include "target/sh4/cpu.h"
+#include "hw/core/cpu.h"
+#include "accel/tcg/cpu-loop.h"
 /*
  * The CDJ-2000's DSP: a C6727 (C67x+) that MAIN boots and feeds through its
  * host port (UHPI) in full-address mode. The C67x+ instruction set is a
@@ -348,19 +350,23 @@ static bool window_trace_periodic(uint32_t wo)
 static void window_write_trace(uint32_t wo, uint64_t val, unsigned size)
 {
     static int trace = -1;                 /* 0 off, 1 without the periodic words, 2 all */
-    CPUState *cs = first_cpu;
-    CPUSH4State *env = cs ? &SUPERH_CPU(cs)->env : NULL;
+    CPUState *cs = current_cpu;            /* NULL: not a CPU access (qtest, a DMA) */
+    uint64_t data[8] = { 0 };
 
     if (trace < 0) {
         const char *v = getenv("CDJ_DSP_WINDOW_TRACE");
-        trace = v == NULL ? 0 : strcmp(v, "all") == 0 ? 2 : 1;
+        trace = !v || !*v || !strcmp(v, "0") ? 0 : !strcmp(v, "all") ? 2 : 1;
     }
     if (!trace || !((wo >= 0x7b00 && wo < 0x7d40) || (wo >= 0x8100 && wo < 0x8140)) ||
         (trace == 1 && window_trace_periodic(wo))) {
         return;
     }
+    /* env->pc is not written back for a store: the unwinder has the storing instruction's. */
+    if (cs) {
+        cpu_unwind_state_data(cs, cs->mem_io_pc, data);
+    }
     fprintf(stderr, "cdj2000-win: +0x%04x size %u = 0x%08x t=%.4f pc=%08x pr=%08x\n", wo, size, (uint32_t)val,
-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, env ? env->pc : 0, env ? env->pr : 0);
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, (uint32_t)data[0], cs ? SUPERH_CPU(cs)->env.pr : 0);
 }
 
 static void hpi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)

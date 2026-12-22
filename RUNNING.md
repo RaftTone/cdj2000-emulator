@@ -1308,9 +1308,9 @@ apply. With it:
   to the window's control words (`+0x7b00..+0x7d3f`, `+0x8100..+0x813f`), the
   write counterpart of `CDJ_DSP_READ_TRACE` (which watches the behavioural
   model's window, not this core's). A line reads `cdj2000-win: +OFFSET size N =
-  VALUE t=SECONDS pc=PC pr=PR`: the value as written, guest time, and MAIN's
-  `pc` and `pr`, so a write names its writer without a gdb watchpoint
-  (those stop the guest at every hit on this RAM). The words MAIN rewrites all
+  VALUE t=SECONDS pc=PC pr=PR`: the value as written, guest time, the storing
+  instruction's `pc` and MAIN's `pr`, so a write names its writer without a gdb
+  watchpoint (those stop the guest at every hit on this RAM). The words MAIN rewrites all
   the time are left out (98 % of the lines of a stock run: the rate words
   `+0x7bc0`, `+0x7bc4`, `+0x7bd4`, and the ones rewritten about 333 times a
   second, `+0x7bc8`, `+0x7bcc`, `+0x7bd0`, `+0x7bdc`, `+0x7c00` and
