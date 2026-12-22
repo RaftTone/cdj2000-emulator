@@ -173,6 +173,7 @@ typedef struct CdjUsbhPipe {
     GByteArray *tx;                 /* written by the CPU or the DMAC */
     unsigned tx_pos;
     bool tx_valid;                  /* BVAL: the buffer may go on the wire */
+    bool tx_dma;                    /* DMA-filled, not whole packets: full ones go */
     int64_t tx_hold_until;          /* a DMA-filled buffer waits for the schedule */
     bool stopped;                   /* no more IN tokens until PID is rewritten */
     uint32_t in_total;              /* DCP: data-stage bytes since the SETUP */
@@ -397,6 +398,7 @@ static void pipe_tx_clear(CdjUsbhPipe *p)
     g_byte_array_set_size(p->tx, 0);
     p->tx_pos = 0;
     p->tx_valid = false;
+    p->tx_dma = false;
 }
 
 static void pipe_set_pid(CdjUsbhPipe *p, unsigned pid)
@@ -489,7 +491,21 @@ static void cdj_usbh_dma_service(CdjUsbhState *s, unsigned fifo)
             dma->memory += n;
             dma->remaining -= n;
             dma->moved += n;
-            p->tx_valid = true;
+            /*
+             * A buffer goes on the wire when it holds a whole packet, or on
+             * BVAL. A transfer that is not whole packets gets its tail by PIO
+             * (WRITE(10) of 2048 bytes: 2016 by DMA, 32 by PIO; the driver
+             * writes no BVAL, the tail fills the last packet), so until then
+             * only the whole packets go. Sending all of it after the hold
+             * put the 480-byte part on the wire alone whenever the driver
+             * wrote the tail later than a microframe: the command got no
+             * CSW, and the driver's 5 s timeout stalled all file I/O.
+             */
+            if (p->tx->len % pipe_maxp(s, p)) {
+                p->tx_dma = true;
+            } else {
+                p->tx_valid = true;
+            }
             /*
              * The DMAC is done the moment the last byte has left memory; the
              * host puts the packet on the bus only in its schedule, and the
@@ -939,7 +955,8 @@ static void cdj_usbh_run_pipe(CdjUsbhState *s, CdjUsbhPipe *p)
         unsigned len;
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-        if (!p->tx_valid) {
+        if (!p->tx_valid
+            && !(p->tx_dma && p->tx->len - p->tx_pos >= pipe_maxp(s, p))) {
             return;
         }
         if (now < p->tx_hold_until) {
@@ -1208,6 +1225,9 @@ static void cdj_usbh_fifo_write(CdjUsbhState *s, unsigned fifo,
         bytes[i] = value >> (8 * i);
     }
     g_byte_array_append(p->tx, bytes, size);
+    if (p->tx_dma) {
+        cdj_usbh_kick(s, KICK_NS);      /* the tail may have filled a packet */
+    }
 }
 
 static uint16_t cdj_usbh_fifoctr_read(CdjUsbhState *s, unsigned fifo)
