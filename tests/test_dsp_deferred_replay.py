@@ -8,6 +8,8 @@ import pytest
 
 from test_dsp_checkpoint_replay import ROOT, encoded_event, make_checkpoint
 
+pytestmark = pytest.mark.usefixtures('replay_toolchain')
+
 
 def run_deferred(tmp_path, mode, events, *, standalone=False):
     directory, checkpoint = make_checkpoint(tmp_path, mode)

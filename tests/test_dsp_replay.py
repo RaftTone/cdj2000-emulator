@@ -90,7 +90,8 @@ def test_compact_trace_preserves_execution_and_coverage(tmp_path, monkeypatch):
 def _require_replay_toolchain():
     import shutil
     if not DEFAULT_FORMATS.is_file():
-        pytest.skip('requires GNU tic6x-insn-formats.h from a GDB 17.2 build')
+        pytest.skip(f'no {DEFAULT_FORMATS.relative_to(ROOT)}: build the GUI simulator (BUILD.md), or unpack '
+                    'that one file from gdb-17.2.tar.xz as .github/workflows/tests.yml does')
     if not (shutil.which('cc') or shutil.which('gcc')):
         pytest.skip('requires C compiler')
 

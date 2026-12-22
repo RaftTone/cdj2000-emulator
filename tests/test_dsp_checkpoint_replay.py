@@ -116,6 +116,7 @@ def test_accepts_hashmatched_fault_only_checkpoint_as_diagnostic_provenance(tmp_
     assert selected == checkpoint
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_diagnostic_checkpoint_rejects_event_injection_even_with_forged_hash(
         tmp_path):
     checkpoint_dir, checkpoint = make_checkpoint(tmp_path)
@@ -168,6 +169,7 @@ def test_rejects_fault_only_checkpoint_without_hashmatched_complete_snapshot_pro
         checkpoint_provenance(checkpoint, data, checkpoint_info(data))
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_injects_and_repeat_gates_connected_stop(tmp_path):
     checkpoint_dir, checkpoint = make_checkpoint(tmp_path)
 
@@ -201,6 +203,7 @@ def test_injects_and_repeat_gates_connected_stop(tmp_path):
     assert failure['stop']['reason'] == failure['stop']['fault']
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_rejects_event_transcript_without_manifest_provenance(tmp_path):
     checkpoint_dir, checkpoint = make_checkpoint(tmp_path)
     (checkpoint_dir / 'manifest.json').write_text(json.dumps({
@@ -220,6 +223,7 @@ def test_rejects_event_transcript_without_manifest_provenance(tmp_path):
     assert 'event-transcript provenance' in result.stderr
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_connected_stop_limit_preserves_verified_boundary(tmp_path):
     checkpoint_dir, checkpoint = make_running_checkpoint(tmp_path)
     transcript = tmp_path / 'events.jsonl'
@@ -247,6 +251,7 @@ def test_connected_stop_limit_preserves_verified_boundary(tmp_path):
     assert (output / 'final.cdjdsp').is_file()
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_rejects_connected_stop_state_mismatch(tmp_path):
     checkpoint_dir, checkpoint = make_checkpoint(tmp_path)
     transcript = tmp_path / 'events.jsonl'
@@ -274,6 +279,7 @@ def test_rejects_connected_stop_state_mismatch(tmp_path):
     assert 'observed pc=' in result.stderr and '; expected pc=' in result.stderr
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_later_dspint_alone_resumes_event_replay(tmp_path):
     checkpoint_dir, checkpoint = make_checkpoint(
         tmp_path, stop_reason='phase budget exhausted')
@@ -317,6 +323,7 @@ def test_later_dspint_alone_resumes_event_replay(tmp_path):
     (encoded_event(2, 'boot_phase', value=1, boot_phase=1),
      ['--steps', '10', '--cycles', '1'], 'cycle_limit'),
 ])
+@pytest.mark.usefixtures('replay_toolchain')
 def test_event_budget_exhaustion_is_explicit_and_nonresumable(
         tmp_path, tail, budget_args, reason):
     checkpoint_dir, checkpoint = make_running_checkpoint(tmp_path)
@@ -355,6 +362,7 @@ def test_event_budget_exhaustion_is_explicit_and_nonresumable(
     assert not (output / 'coverage.json').exists()
 
 
+@pytest.mark.usefixtures('replay_toolchain')
 def test_limit_coincident_with_exact_recorded_stop_remains_resumable(tmp_path):
     checkpoint_dir, checkpoint = make_running_checkpoint(tmp_path)
     transcript = tmp_path / 'events.jsonl'
@@ -391,6 +399,7 @@ def test_limit_coincident_with_exact_recorded_stop_remains_resumable(tmp_path):
     (1, 1),  # Exact counters but a bad PC is genuine divergence.
     (0, 0),  # Backward/corrupt counters are never explained by a limit.
 ])
+@pytest.mark.usefixtures('replay_toolchain')
 def test_event_budget_does_not_mask_recorded_stop_divergence(
         tmp_path, packets, cycles):
     checkpoint_dir, checkpoint = make_running_checkpoint(tmp_path)
