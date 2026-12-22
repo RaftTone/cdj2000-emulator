@@ -104,7 +104,7 @@ def power_off(out: Path, pid: int | None = None, wait: float = 30) -> dict:
     if pid is None:
         pid = int((out / "boot_vm.pid").read_text())
         # the file outlives the deck, and pids are used again: never kill a group that is not a deck's
-        command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+        command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
         if command.strip() and "boot_vm" not in command:
             raise SystemExit(f"peer_power: {out} was off already; pid {pid} is now: {command.strip()[:80]}")
     argv = json.loads((out / "argv.json").read_text())["argv"] if (out / "argv.json").exists() else []
