@@ -128,3 +128,82 @@ def test_sync_grants_the_least_promise_of_the_others(tmp_path):
     finally:
         hub.clients.clear()
         hub.close()
+
+
+def sync_hub(tmp_path):
+    return link_hub.SyncHub(tmp_path, "127.0.0.1:0", decks=2, replay=None, replay_delay=0)
+
+
+def deck(hub, ident):
+    """A connected deck: the hub's end is registered, the other end is returned to read what the hub sends."""
+    here, there = socket.socketpair()
+    hub.clients[here] = dict(id=ident, buffer=bytearray(), out=bytearray(), events=1, rx=0, tx=0, t=0, promise=0, granted=-1, joined=False)
+    hub.sel.register(here, 1, "deck")
+    return here, there
+
+
+def sent(sock):
+    """[(kind, t, payload)] the hub wrote to a deck."""
+    sock.setblocking(False)
+    try:
+        data = sock.recv(1 << 20)
+    except BlockingIOError:
+        data = b""
+    out = []
+    while data:
+        t, size = struct.unpack_from("<QI", data, 8)
+        out.append((data[4], t, data[20:20 + size]))
+        data = data[20 + size:]
+    return out
+
+
+def send_time(hub, conn, t, promise):
+    hub.message(conn, hub.clients[conn], link_hub.SYNC_TIME, t, struct.pack("<Q", promise))
+
+
+def test_a_deck_that_stays_is_granted_a_little_past_its_own_time_not_never_after_a_peer_left(tmp_path):
+    hub = sync_hub(tmp_path)
+    try:
+        a, a_end = deck(hub, 1)
+        b, b_end = deck(hub, 2)
+        for conn in (a, b):
+            hub.message(conn, hub.clients[conn], link_hub.SYNC_HELLO, 0, b"")
+        send_time(hub, a, 50, 60)
+        send_time(hub, b, 40, 55)
+        hub.update_grants()
+        hub.drop(b)                                    # a real drop: the deck's socket closes
+        send_time(hub, a, 5_000_000_000, 5_000_000_100)
+        assert hub.grant(a) == 5_000_000_000 + link_hub.GHOST_NS < link_hub.NEVER
+    finally:
+        hub.close()
+
+
+def test_a_deck_that_boots_again_runs_on_its_own_clock_from_zero(tmp_path):
+    hub = sync_hub(tmp_path)
+    try:
+        a, a_end = deck(hub, 1)
+        b, b_end = deck(hub, 2)
+        for conn in (a, b):
+            hub.message(conn, hub.clients[conn], link_hub.SYNC_HELLO, 0, b"")
+        hub.update_grants()
+        hub.drop(b)
+        send_time(hub, a, 90_000_000_000, 90_000_000_500)
+
+        c, c_end = deck(hub, 3)                          # the peer, switched on again: its clock starts at 0
+        hub.update_grants()
+        assert sent(c_end) == []                         # no grant in the others' time before its hello
+        hub.message(c, hub.clients[c], link_hub.SYNC_HELLO, 0, b"")
+        assert hub.clients[c]["offset"] == 90_000_000_500
+        hub.update_grants()
+        assert [m for m in sent(c_end) if m[0] == link_hub.SYNC_TIME] == [(link_hub.SYNC_TIME, 0, struct.pack("<Q", 0))]
+        send_time(hub, a, 91_000_000_000, 91_000_000_000)        # A moves on: C may follow, in C's own time
+        hub.update_grants()
+        assert sent(c_end) == [(link_hub.SYNC_TIME, 999_999_500, struct.pack("<Q", 999_999_500))]
+        # a frame C sends is stamped in the hub's time, and one A sends reaches C in C's
+        frame = udp_frame(50000, prodj(0x06, 0x36, {0x24: 1}))
+        hub.message(c, hub.clients[c], link_hub.SYNC_FRAME, 1_000_000, frame)
+        assert hub.clients[c]["promise"] == 90_000_000_500 + 1_000_000
+        hub.message(a, hub.clients[a], link_hub.SYNC_FRAME, 91_000_000_000, frame)
+        assert sent(c_end)[-1][:2] == (link_hub.SYNC_FRAME, 999_999_500)
+    finally:
+        hub.close()

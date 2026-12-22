@@ -52,6 +52,7 @@ the co-simulation's, so the timeouts are in guest seconds too.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -173,9 +174,13 @@ class Run:
                         "--dense-gif", str(self.out / "dense.gif")]
         command += self.args.boot_arg
         (self.out / "command.txt").write_text(" ".join(command) + "\n")
+        # peer_power: the pid is what a power cut kills (the whole process group), the arguments are what a
+        # power-on starts the same deck again from
+        (self.out / "argv.json").write_text(json.dumps({"argv": self.args.argv, "cwd": os.getcwd()}) + "\n")
         self.proc = subprocess.Popen(command, cwd=ROOT, env=env,
                                      stdout=open(self.out / "boot_vm.out", "w"),
                                      stderr=subprocess.STDOUT, start_new_session=True)
+        (self.out / "boot_vm.pid").write_text(f"{self.proc.pid}\n")
         if self.args.show:
             time.sleep(6)
             self.viewer = subprocess.Popen(
@@ -693,6 +698,7 @@ def main(argv=None) -> int:
     parser.add_argument("--full-frame", action="store_true",
                         help="screenshots keep all 255 capture rows, not just the glass's 234")
     args = parser.parse_args(argv)
+    args.argv = list(sys.argv[1:] if argv is None else argv)
     if args.full_frame:
         os.environ["CDJ_FULL_FRAME"] = "1"
 
