@@ -136,7 +136,12 @@ def test_a_typo_stops_the_board(tmp_path, variable, value, message):
     assert message in done.stderr
 
 
-<<<<<<< HEAD
+def test_a_typo_in_the_dsp_lag_stops_the_board(tmp_path):
+    done = board_exit(tmp_path, {"CDJ_DSP_CORE": "c6727", "CDJ_C6727_LAG_US": "2ms"})
+    assert done.returncode != 0
+    assert "CDJ_C6727_LAG_US: not a number of microseconds" in done.stderr
+
+
 # ---- USB faults on the stick's bulk-only transport (cdj2000_usbh.c) --------
 #
 # The test is the host driver, as in test_usbh_hub.py: QEMU's usb-storage on
@@ -336,9 +341,3 @@ def test_usb_read_error_then_a_medium_error_sense(stick):
     text = finish()
     assert "cdj2000-usb: stress: READ(10) block 0x2 x2 fails, sense 03/11/00" in text
     assert "1 read errors (1 senses made 03/11/00)" in text
-=======
-def test_a_typo_in_the_dsp_lag_stops_the_board(tmp_path):
-    done = board_exit(tmp_path, {"CDJ_DSP_CORE": "c6727", "CDJ_C6727_LAG_US": "2ms"})
-    assert done.returncode != 0
-    assert "CDJ_C6727_LAG_US: not a number of microseconds" in done.stderr
->>>>>>> pr/stress
