@@ -15,6 +15,8 @@ licence of each.
 | `qemu-main-loop-macos-hires.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-usb-hub-high-speed.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-advance.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-odd-fetch-address-error.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-mips.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -155,6 +157,16 @@ modelled; packets reach the device by address as before, and
 and port. The property defaults to off, so every existing command line gets
 the same hub as before.
 
+`qemu-icount-mips.patch` lets `-icount shift=N` take any instruction rate:
+with `CDJ_ICOUNT_MIPS=R` in QEMU's environment an instruction is
+1,000,000 / R ps of guest time (`icount_to_ns`, and `icount_round` for the
+budget to the next timer) instead of 2^N ns, so MAIN can run at the deck's
+rate rather than at 250 or 125 MIPS (RUNNING.md, "SH-4 at deck speed"). Only a
+fixed shift takes it (`shift=auto` adapts the shift itself); a value outside
+1..1,000,000 stops QEMU. Unset, nothing changes.
+`tests/test_qemu_sh4_irq_timer.py` times a counter loop against TMU0: 250.0,
+162.0 and 216.5 million instructions a guest second for unset, 162 and 216.5.
+
 ### What each one costs
 
 Without (3) the CDJ's RTOS never survives its first timer tick. Its interrupt
@@ -222,6 +234,23 @@ monotonic and the timers that fall due meanwhile fire, in order, right after.
 The board's stress mode (`CDJ_MAIN_STALL`, RUNNING.md "Stress mode") calls it
 from a virtual-clock timer to take the CPU away from MAIN for a while, as a
 busy bus does on the deck. Nothing calls it unless that is set.
+
+---
+
+## `qemu-sh4-odd-fetch-address-error.patch` — a jump to an odd address
+
+On the SH-4 an instruction fetch from an odd address is an address error: the
+read kind, `EXPEVT` 0x0E0, with the address in `TEA`, taken before anything is
+fetched, so `SPC` is that address too. QEMU never checked: the translator
+fetched the misaligned halfword and ran it, and the exception was whatever
+that halfword did: a firmware crash showed `EXPEVT` 0x100 (a data
+write address error) where a real deck records 0x0E0. The patch raises 0x0E0
+at the start of the translation block, the only place the PC can be odd,
+with `TEA` set from the PC. `tests/test_qemu_sh4_address_error.py` jumps to
+an odd ROM address with no firmware: without the patch the halfword there,
+0x0900, is an illegal instruction (0x180); with it the handler reads 0x0E0,
+and `TEA` and `SPC` hold the odd address. It is made against a tree with
+the patches above applied (`translate.c` carries the TCG fast paths).
 
 ---
 
