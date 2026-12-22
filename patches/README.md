@@ -219,7 +219,7 @@ On the SH-4 an instruction fetch from an odd address is an address error: the
 read kind, `EXPEVT` 0x0E0, with the address in `TEA`, taken before anything is
 fetched, so `SPC` is that address too. QEMU never checked: the translator
 fetched the misaligned halfword and ran it, and the exception was whatever
-that halfword did. The mod's crash records showed `EXPEVT` 0x100 (a data
+that halfword did: a firmware crash showed `EXPEVT` 0x100 (a data
 write address error) where a real deck records 0x0E0. The patch raises 0x0E0
 at the start of the translation block, the only place the PC can be odd,
 with `TEA` set from the PC. `tests/test_qemu_sh4_address_error.py` jumps to
