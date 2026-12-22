@@ -834,8 +834,18 @@ def main() -> int:
     if dense:
         dense.start()
     try:
-        time.sleep(3)
-        mon = socket.create_connection(("127.0.0.1", PORT + 1), timeout=5)
+        # Without --cosim MAIN runs from here on, and the GUI has always come 3 s after it.  With it MAIN is paused
+        # until the GUI connects, so the monitor's port is all there is to wait for.
+        time.sleep(0 if args.cosim else 3)
+        give_up = time.monotonic() + 5
+        while True:
+            try:
+                mon = socket.create_connection(("127.0.0.1", PORT + 1), timeout=5)
+                break
+            except OSError:
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.05)
         mon.settimeout(1.0)
 
         if args.poke:
