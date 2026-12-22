@@ -244,8 +244,8 @@ static void take_branch(c66x_core *c, uint32_t target, xctx *x)
 
 static void spl_start(c66x_core *c, const c66x_insn *in, xctx *x);
 
-/* An address off its access size: the C6000 silicon drops the low bits (the emulator used the byte address and so hid docs/460's bug of the
- * stems mix).  Counted, and the first few logged with the packet's address. */
+/* An address off its access size: the C6000 silicon drops the low bits (using the
+ * byte address would hide a program's misaligned pointer).  Counted, and the first few logged with the packet's address. */
 static uint64_t c6x_misaligned;         /* a file counter, not in c66x_stats: the JIT modules are built against the core's layout */
 static uint32_t ea_misaligned(c66x_core *c, const c66x_insn *in, uint32_t ea)
 {
