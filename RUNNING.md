@@ -358,9 +358,10 @@ so a mask is only usable against the run it was made for.
 ## Accept or refuse an emulator build
 
 `python -m tools.cdj_main.regress --out runs/regress/NAME` plays stock firmware through three runs of one deck, one after
-the other, and prints one PASS / FAIL line per scenario; exit code 0 is all passed, 1 a failure, 2 something missing.
-`CDJ_QEMU` and `CDJ_BFIN_SIM` pick the build. `--only link` is the two-deck run: two decks at once, so twice the load, and
-not part of the default. The scenarios are in the tool's own help text.
+the other, and prints one PASS / FAIL line per scenario; exit code 0 is all passed, 1 a failure, 2 something missing
+or a port taken (PORT..PORT+5, for `link` also PORT+50..PORT+55). `CDJ_QEMU` and `CDJ_BFIN_SIM` pick the build. `--only link` is the two-deck run: two decks at once, so twice the load, and
+not part of the default. Its key sequence has not passed yet: in its one run deck B browsed deck A's card over LINK but stopped one ENTER
+short of the load; the sequence was corrected after that and not run again. The scenarios are in the tool's own help text.
 
 It builds its own card (`cue_fixture`, synthetic, with noise in the tracks so that every stretch of the DAC tap names
 its place in the track) and needs the firmware and ffmpeg. `results.json` keeps the SHA-256 of the QEMU binary and the

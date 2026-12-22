@@ -46,7 +46,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.cdj_main import cue_fixture, make_upd, peer_power
-from tools.paths import FIRMWARE, PACKETS, REPO_ROOT as ROOT
+from tools.paths import BFIN_SIM, FIRMWARE, PACKETS, REPO_ROOT as ROOT
 
 PY = sys.executable
 RATE = 44100
@@ -242,8 +242,9 @@ def update(report: Report, out: Path, port: int, timeout: float = 600) -> None:
 def link(report: Report, card: Path, port: int) -> Path:
     out = Path("runs/rl")               # short: a unix socket under it (two-decks.sh)
     ref = frames(next((card.parent / "stick").rglob("*.wav")))
+    # B: LINK, then ENTER on the first row four times: ARTIST, the artist, the album, the WAV
     env = dict(os.environ, ROOT_ROW="4", PLAYLIST_ROW="0", STOP_B="library", HUB_SECONDS="3600",
-               THEN_B="link:8,rot+4:4,17.0:8,17.0:8,17.0:12,16.0:6",
+               THEN_B="link:12,17.0:8,17.0:8,17.0:8,17.0:12,16.0:6",
                ARGS_A=" ".join(tap_env(ROOT / out / "a.wav")), ARGS_B=" ".join(tap_env(ROOT / out / "b.wav")))
     (ROOT / out).mkdir(parents=True, exist_ok=True)
     for deck in ("a", "b"):
@@ -274,8 +275,7 @@ def link(report: Report, card: Path, port: int) -> Path:
 
 def missing(only: list[str]) -> list[str]:
     qemu = Path(os.environ.get("CDJ_QEMU", ROOT / "build/qemu/build/qemu-system-sh4"))
-    simulator = Path(os.environ.get("CDJ_BFIN_SIM", ROOT / "bin/cdj-run"))
-    need = [qemu, simulator, FIRMWARE / "main-firmware.bin", FIRMWARE / "gui-boot-memory.elf",
+    need = [qemu, BFIN_SIM, FIRMWARE / "main-firmware.bin", FIRMWARE / "gui-boot-memory.elf",
             FIRMWARE / "gui-flash-image.bin", PACKETS / "status-standalone.bin"]
     return [str(p) for p in need if not p.exists()] + ([] if shutil.which("ffmpeg") else ["ffmpeg"])
 
@@ -325,10 +325,12 @@ def main(argv=None) -> int:
     if "link" in only:
         linked = link(report, card, args.port)
     ok = all(row["pass"] for row in report.rows.values())
-    qemu = Path(os.environ["CDJ_QEMU"])
+    qemu, sha = Path(os.environ["CDJ_QEMU"]), lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
     (out / "results.json").write_text(json.dumps(
-        {"pass": ok, "wall_s": round(time.time() - began), "qemu": str(qemu),
-         "qemu_sha256": hashlib.sha256(qemu.read_bytes()).hexdigest(), "scenarios": report.rows}, indent=1) + "\n")
+        {"pass": ok, "wall_s": round(time.time() - began), "qemu": str(qemu), "qemu_sha256": sha(qemu),
+         "simulator": str(BFIN_SIM), "simulator_sha256": sha(BFIN_SIM),
+         "switches": {k: v for k, v in sorted(os.environ.items()) if k.startswith(("CDJ_", "BFIN_", "C66X_"))},
+         "scenarios": report.rows}, indent=1) + "\n")
     print(f"{'PASS' if ok else 'FAIL'}  {sum(r['pass'] for r in report.rows.values())} of {len(report.rows)}, "
           f"{(time.time() - began) / 60:.0f} min, {out / 'results.json'}")
     if ok and not args.keep:
