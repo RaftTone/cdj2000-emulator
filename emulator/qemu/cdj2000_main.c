@@ -5699,7 +5699,7 @@ static void cdj2000_main_init(MachineState *machine)
 #ifdef _WIN32
     cdj_host_timer_resolution();
 #endif
-    ssize_t loaded;
+    g_autofree uint8_t *image = NULL;
 
     cdj_stress_setup();
     cdj_nxs_profile = !strcmp(object_get_typename(OBJECT(machine)), MACHINE_TYPE_NAME("cdj2000nxs-main"));
@@ -5755,27 +5755,21 @@ static void cdj2000_main_init(MachineState *machine)
                      "(firmware/main-firmware.bin)");
         exit(1);
     }
-    loaded = load_image_targphys(firmware, ROM_BASE, ROM_SIZE, NULL);
-    if (loaded < 0) {
+    /*
+     * Written into the part once.  As ROM blobs (load_image_targphys) QEMU
+     * puts them back at every machine reset, and a restart of MAIN would undo
+     * what the firmware wrote.  A blank NOR part reads 0xff: the settings
+     * sectors at 0x3e0000 and whatever else the image does not cover.
+     */
+    image = g_malloc(ROM_SIZE);
+    memset(image, 0xff, ROM_SIZE);
+    if (get_image_size(firmware, NULL) > ROM_SIZE
+        || load_image_size(firmware, image, ROM_SIZE) <= 0) {
         error_report("cdj2000-main: cannot load '%s'", firmware);
         exit(1);
     }
-    /*
-     * A blank NOR part reads 0xff, and the ROM loader leaves whatever the
-     * image does not cover at zero.  The application erases the settings
-     * sectors at 0x3e0000 itself before it uses them, so it never noticed;
-     * the loader's recovery run does not touch them and dumped zeros where
-     * the part would give 0xff (update-24).  Fill the remainder as a second
-     * ROM blob so both firmwares see a blank part from reset onwards.
-     */
-    if (loaded < ROM_SIZE) {
-        void *blank = g_malloc(ROM_SIZE - loaded);
-
-        memset(blank, 0xff, ROM_SIZE - loaded);
-        rom_add_blob_fixed("cdj2000.flash-blank", blank, ROM_SIZE - loaded,
-                           ROM_BASE + loaded);
-        g_free(blank);
-    }
+    address_space_write_rom(&address_space_memory, ROM_BASE,
+                            MEMTXATTRS_UNSPECIFIED, image, ROM_SIZE);
 
     reset = g_new0(CdjResetState, 1);
     reset->cpu = cpu;
