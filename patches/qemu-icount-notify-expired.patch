@@ -1,0 +1,56 @@
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -68,8 +68,12 @@
+ 
+ static void icount_notify_aio_contexts(void)
+ {
+-    /* Wake up other AioContexts.  */
+-    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++    /*
++     * Wake up other AioContexts that have something to run.  Waking them
++     * all for every timer of the machine costs a system call a time, and
++     * the main loop, once awake, wants the BQL this thread is running with.
++     */
++    qemu_clock_notify_expired(QEMU_CLOCK_VIRTUAL);
+     qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+ }
+ 
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -201,6 +201,15 @@
+ void qemu_clock_notify(QEMUClockType type);
+ 
+ /**
++ * qemu_clock_notify_expired:
++ * @type: the clock type
++ *
++ * The same for the timer lists that have an expired timer, except the
++ * default one, whose timers the caller is about to run itself.
++ */
++void qemu_clock_notify_expired(QEMUClockType type);
++
++/**
+  * qemu_clock_enable:
+  * @type: the clock type
+  * @enabled: true to enable, false to disable
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -146,6 +146,18 @@
+     QEMUClock *clock = qemu_clock_ptr(type);
+     QLIST_FOREACH(timer_list, &clock->timerlists, list) {
+         timerlist_notify(timer_list);
++    }
++}
++
++void qemu_clock_notify_expired(QEMUClockType type)
++{
++    QEMUTimerList *timer_list;
++    QEMUClock *clock = qemu_clock_ptr(type);
++    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
++        if (timer_list != main_loop_tlg.tl[type]
++            && timerlist_expired(timer_list)) {
++            timerlist_notify(timer_list);
++        }
+     }
+ }
+ 

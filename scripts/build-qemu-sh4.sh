@@ -66,6 +66,7 @@ set -- \
     "$REPO/patches/qemu-icount-advance.patch" \
     "$REPO/patches/qemu-sh4-odd-fetch-address-error.patch" \
     "$REPO/patches/qemu-icount-mips.patch" \
+    "$REPO/patches/qemu-icount-notify-expired.patch" \
     "$REPO/patches/qemu-icount-mips-round.patch"
 applied=0
 index=0

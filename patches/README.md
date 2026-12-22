@@ -17,6 +17,7 @@ licence of each.
 | `qemu-icount-advance.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-sh4-odd-fetch-address-error.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-mips.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-notify-expired.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-icount-mips-round.patch` | QEMU 11.x, after the MIPS patch | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
@@ -175,6 +176,12 @@ those ends are the host's (a co-simulation step, a timer on the host's clock).
 At 1000 / 2^N MIPS a time is always whole and nothing changes. The same test
 file compares an interrupt's instruction with and without another timer just
 before it, at 173 MIPS.
+
+`qemu-icount-notify-expired.patch`: under `-icount` the vCPU thread runs the
+virtual clock's timers itself, and before each of them it also woke every other
+timer list's owner, the main loop included, which then wanted the BQL the vCPU
+thread was holding. Now only a list with an expired timer is woken. The timers
+and their times are the same.
 
 ### What each one costs
 
