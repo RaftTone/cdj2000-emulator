@@ -58,7 +58,7 @@ def test_off_kills_the_whole_group_without_a_word(tmp_path):
     launcher = subprocess.Popen([sys.executable, "-c",
                                  "import subprocess,sys,time;"
                                  "subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
-                                 "time.sleep(60)"], start_new_session=True)
+                                 "time.sleep(60)", "boot_vm"], start_new_session=True)
     child = None
     try:
         (tmp_path / "boot_vm.pid").write_text(f"{launcher.pid}\n")
@@ -71,6 +71,19 @@ def test_off_kills_the_whole_group_without_a_word(tmp_path):
     finally:
         if launcher.poll() is None:
             launcher.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="POSIX process groups")
+def test_off_leaves_a_process_that_only_has_the_old_pid_alone(tmp_path):
+    other = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"], start_new_session=True)
+    try:
+        (tmp_path / "boot_vm.pid").write_text(f"{other.pid}\n")
+        with pytest.raises(SystemExit, match="off already"):
+            peer_power.power_off(tmp_path, wait=1)
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()
 
 
 @pytest.mark.parametrize("script", ["two-decks.sh", "peer-power.sh"])
