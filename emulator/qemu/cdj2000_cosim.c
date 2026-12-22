@@ -35,8 +35,10 @@
  * time in ns since the connection (u64), the payload length (u32), all little
  * endian -- and the payload: TIME (1, empty), RECORD (2, a frame of MAIN's,
  * the body the record socket carried after "CDJL" + length), REQUEST (3, bytes
- * the GUI sent, what the request socket carried) and HELLO (4, empty, the
- * GUI's time 0).  The two chardev sockets stay open and carry nothing.
+ * the GUI sent, what the request socket carried), HELLO (4, empty, the
+ * GUI's time 0) and RESET (5, one byte: the level of the GUI board's reset
+ * line, sent only with CDJ_GUI_RESET=1).  The two chardev sockets stay open
+ * and carry nothing.
  *
  * MAIN should start paused (-S): it is started when the GUI connects, so both
  * begin at guest time 0.  Without -S it waits for the GUI at its first step.
@@ -71,6 +73,10 @@ void cdj_cosim_send_record(const uint8_t *frame, unsigned len)
 {
 }
 
+void cdj_cosim_gui_reset(bool high)
+{
+}
+
 bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
 {
     const char *spec = getenv("CDJ_COSIM");
@@ -88,7 +94,8 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
 #include <poll.h>
 #include <sys/socket.h>
 
-enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4 };
+enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4,
+       COSIM_RESET = 5 };
 #define COSIM_HEADER        20
 #define COSIM_PAYLOAD_MAX   8192
 #define COSIM_WAIT_NOTE_S   10          /* say so when the GUI is this slow */
@@ -489,6 +496,13 @@ void cdj_cosim_send_record(const uint8_t *frame, unsigned len)
     }
     cs.records++;
     cosim_send(COSIM_RECORD, cosim_now(), frame, len);
+}
+
+void cdj_cosim_gui_reset(bool high)
+{
+    uint8_t level = high;
+
+    cosim_send(COSIM_RESET, cosim_now(), &level, 1);
 }
 
 bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)

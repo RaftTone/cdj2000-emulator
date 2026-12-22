@@ -707,3 +707,10 @@ still have it.
     (a frame the deck shows half old and half new), and `scanned over X ms` lines show the rows really were spread over
     the frame; `BFIN_PPI_SCANOUT_TEAR=N` forces a torn frame as a positive control. Off by default; paced time bases only; `BFIN_PPI_DMA_DELAY`
     still overrides it. See RUNNING.md, "What the glass shows while the GUI draws".
+
+20. `34-gdb-17.2-cosim-board-reset.patch`: the GUI board's reset line under co-simulation, message type 5 (RESET) of
+    `emulator/qemu/cdj2000_cosim.c`, sent by MAIN with `CDJ_GUI_RESET=1`. While the line is low the board executes
+    nothing and only keeps time with MAIN; when MAIN lets it go the simulator starts itself anew (`execvp` with the same
+    arguments), so every register and memory is as at power-on, while the guest time, the socket and the flash's
+    contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
+    since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".

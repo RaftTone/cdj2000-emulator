@@ -1696,6 +1696,41 @@ now kept out of such sections by default. The crash itself is the
 firmware's to explain: a block on the free list of the export-database
 heap has its two header words overwritten.
 
+### The GUI board's reset line (`CDJ_GUI_RESET`)
+
+MAIN can reset the GUI board: bit 5 of its port 0xfff10048, active low. Without the switch the emulator keeps the bit
+and nothing happens on it, so a GUI that MAIN gave up on stays as it is. The switch needs `--cosim` and is off by
+default; it is for the CDJ-2000 pair (the NXS board's line is not known).
+
+| variable | does |
+|---|---|
+| `CDJ_GUI_RESET=1` | the line reaches the GUI simulator: while it is low the board stands still, and when MAIN lets go it boots again, in the same guest time. QEMU prints `cdj2000: GUI reset line low at t=...`, the simulator `the board starts anew at guest t=...` |
+
+Who does what (stock 4.33 MAIN, 4.20 GUI):
+
+* the boot ROM drives the line low and raises it within microseconds, so every start of MAIN starts the GUI too;
+* after that only MAIN's link task pulls it, after 2334 passes of 3 ms without an answer (7 s), for one tick, and again
+  every 7 s while the GUI stays silent. A MAIN that hangs before its RTOS, or in the update mode, never does;
+* the GUI shows E-8709 by its own clock: 10 000 ticks without a first record, 5000 without a further one.
+
+A cycle of resets shows on the glass: black, the logo or the play screen, "Wait", `E-7023: GUI CPU ERROR`, depending on
+what gets through before the next one. A steady E-8709 means that MAIN does not run its link task at all; with "Wait" on
+it, that MAIN never spoke.
+
+`CDJ_MAIN_POKE` stops MAIN where a test needs it: before its RTOS a branch to itself (0x0009affe) over a function's first
+word is enough. Later that only stops one task and the link goes on; the CPU stands still with every interrupt masked
+first (0x400ee0ff, then 0x0009affe in the next word). With `CDJ_MAIN_POKE_EVERY_MS=0` the words are written once.
+
+A reset of MAIN itself (an exception with SR.BL set; the SH7764 has no manual reset, its manual sends the watchdog down
+the power-on path too) needs `--qemu-arg=-action --qemu-arg=reboot=reset`, because `boot_vm` ends the run otherwise. SDRAM
+and the flash keep their contents over it; the port register, the DMAC and the link's receiver do not, so the GUI is
+reset with MAIN and the link comes up again.
+
+Limits: the restarted GUI boots the image the run was started with, also if its firmware has rewritten the flash since
+(the flash's contents themselves are kept); the other MAIN peripherals keep their registers over a reset of MAIN;
+the frame archive counts from f000001 again after a restart, sort it by the time in the name; `cdj-gui-run` does not
+model the line and says so.
+
 ### Who reads the stick (`CDJ_USB_XFER_LOG=1`)
 
 `CDJ_USB_XFER_LOG=1` prints one line per mass-storage command on the USB

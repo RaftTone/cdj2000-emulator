@@ -2065,6 +2065,44 @@ static uint64_t cdj_link_flag_read(void *opaque, hwaddr offset, unsigned size)
     return flag->reg[offset >> 1] | ((uint32_t)flag->reg[(offset >> 1) + 1] << 16);
 }
 
+/*
+ * The GUI board's reset line, bit 5 of the same port as LINK_FLAG_REG, active
+ * low.  The boot ROM makes the pin an output and raises it a few instructions
+ * later (0xa0000240), so the GUI starts with MAIN; after that only the link
+ * task touches it: after 2334 passes of 3 ms without an answer it holds the
+ * line low for one tick (0x42157a4).  CDJ_GUI_RESET=1 passes the edges to the
+ * GUI over the co-simulation.  The register reads 0 after a reset of MAIN, so
+ * that pulls the line too, as the pin does until the ROM raises it.
+ */
+#define GUI_RESET_BIT   0x0020
+
+static void cdj_gui_reset_line(uint16_t old, uint16_t value)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *env = getenv("CDJ_GUI_RESET");
+
+        on = env && !strcmp(env, "1") && !cdj_nxs_profile;
+    }
+    if (on && ((old ^ value) & GUI_RESET_BIT)) {
+        bool high = value & GUI_RESET_BIT;
+
+        fprintf(stderr, "cdj2000: GUI reset line %s at t=%.6f\n",
+                high ? "high" : "low",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+        cdj_cosim_gui_reset(high);
+    }
+}
+
+static void cdj_link_flag_reset(void *opaque)
+{
+    CdjLinkFlagState *flag = opaque;
+
+    cdj_gui_reset_line(flag->reg[(LINK_FLAG_REG - SOC_BLOCK_BASE) >> 1], 0);
+    memset(flag->reg, 0, sizeof(flag->reg));
+}
+
 static void cdj_link_flag_write(void *opaque, hwaddr offset, uint64_t value,
                                 unsigned size)
 {
@@ -2076,6 +2114,9 @@ static void cdj_link_flag_write(void *opaque, hwaddr offset, uint64_t value,
     }
     if (cdj_nxs_profile && offset == DSP_RESET_REG - SOC_BLOCK_BASE) {
         old_dsp_reset = (flag->reg[offset >> 1] & DSP_RESET_BIT) != 0;
+    }
+    if (offset == LINK_FLAG_REG - SOC_BLOCK_BASE) {
+        cdj_gui_reset_line(flag->reg[offset >> 1], value);
     }
     flag->reg[offset >> 1] = value;
     if (size > 2) {
@@ -5011,6 +5052,7 @@ static void cdj_link_board_init(MemoryRegion *system, struct intc_desc *intc)
     memory_region_init_io(&flag->iomem, NULL, &cdj_link_flag_ops, flag,
                           "cdj2000.soc-block", SOC_BLOCK_SIZE);
     memory_region_add_subregion(system, SOC_BLOCK_BASE, &flag->iomem);
+    qemu_register_reset(cdj_link_flag_reset, flag);
 
     /*
      * One link, two halves.  0xff401000 receives the GUI's 48-byte requests

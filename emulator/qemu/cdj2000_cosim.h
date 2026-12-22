@@ -21,4 +21,7 @@ bool cdj_cosim_active(void);
 /* A frame MAIN put on the link, stamped with the guest time it left. */
 void cdj_cosim_send_record(const uint8_t *frame, unsigned len);
 
+/* MAIN moved the GUI board's reset line; low holds the board in reset. */
+void cdj_cosim_gui_reset(bool high);
+
 #endif

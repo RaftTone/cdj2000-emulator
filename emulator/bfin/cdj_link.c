@@ -223,7 +223,7 @@ static void sleep_ms(unsigned ms)
 #define STATUS_BUF  0x00f00000u
 #define SPORT1_BASE 0xFFC00900u
 
-enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4 };
+enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4, COSIM_RESET = 5 };
 #define COSIM_HEADER      20
 #define COSIM_PAYLOAD_MAX 8192
 
@@ -853,6 +853,9 @@ static void cosim_parse(cdj_link *l, int64_t now)
             }
             l->tail = d;
             l->records++;
+        }
+        if (type == COSIM_RESET) {
+            fprintf(stderr, "bfin-cosim: MAIN moved the reset line; only bin/cdj-run models it\n");
         }
         if (t > l->peer_t) {
             l->peer_t = t;
