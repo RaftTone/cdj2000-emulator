@@ -105,6 +105,44 @@ If you pass a card image that does not exist, `view_vm` says so and stops. That
 check exists because MAIN exits before the GUI ever reaches it, and the window
 would otherwise show the boot screen for ever without saying why.
 
+### A card with coloured cues (a rekordbox 6 / 7 export, synthetic)
+
+```sh
+python -m tools.cdj_main.cue_fixture --out runs/cards/cuefix        # three tracks, spec built in
+python -m tools.cdj_main.cue_fixture --print-spec > tracks.json     # edit, then --spec tracks.json
+python -m tools.cdj_main.view_vm --sd runs/cards/cuefix/card.img
+python -m tools.cdj_main.anlz_cues runs/cards/cuefix/stick          # list every cue of every .DAT / .EXT
+```
+
+`rb_card` and `stick_card` need a rekordbox library or a real stick, and the library's analysis files hold no cues.
+`cue_fixture` writes the whole export itself from a JSON spec, with no rekordbox, ffmpeg or third-party music, and the
+same spec gives the same files byte for byte. Per track: a WAV whose kick, downbeat click and phrase tone sit on exact
+samples; `export.pdb` (title, key, BPM, playlist; rb_card's PDB editing); and the `.DAT` / `.EXT` in the folder the
+player computes from the path (`anlz_path.py`), with PQTZ (one entry per beat), PWAV, PWV2, PWV3 and the cue lists.
+`summary.txt` lists every cue in seconds. The built-in spec has hot cues A to H (plain, coloured by RGB, a synthetic
+code and RGB pair, a 4-beat and an 8-beat hot loop, comments), nine memory cues in colour ids 0 to 8, a memory loop
+and a half-beat memory loop, one track without cues. Left out: PWV5 / PWV4 / PQT2 / `.2EX` (a deck falls back to the
+blue waveform).
+
+What a rekordbox export holds for cues (`tools/cdj_main/anlz_cues.py` has the byte layout):
+
+| where | what |
+| --- | --- |
+| `.DAT`, two `PCOB` tags (hot list, then memory list), read by the CDJ-2000 | `PCPT` entries, 0x38 bytes: cue number (0 = memory), time and loop end in ms, point or loop. **No colour.** Hot cues A to C only |
+| `.EXT`, the same two `PCOB` tags | hot cues D to H |
+| `.EXT`, two `PCO2` tags (hot, memory), read by the 2000NXS2 and later | `PCP2` entries, 88 bytes plus the comment: a memory cue or loop's **colour id at +0x1C** (0 none, 1 to 8 = the rows Pink, Red, Orange, Yellow, Green, Aqua, Blue, Purple of `export.pdb`'s colour table), a quantised loop's length in beats, the comment, and for hot cues the **colour code and RGB** after the comment |
+| `export.pdb` | the colour table rows 1 to 8 (rekordbox-pdb's base export has them); a memory cue's colour is not in the PDB |
+
+Sources: Deep Symmetry's rekordbox export analysis (ANLZ "Cue List Tag" and "Extended (nxs2) Cue List Tag"), crate-digger's
+`rekordbox_anlz.ksy` (`color_id`, `color_code`), beat-link's `CueList`. Checked byte for byte against the real rekordbox 6 / 7
+exports in our fixture cards: the hot cue lists, the empty memory lists and every `PCP2` field (`tests/test_anlz_cues.py`
+holds two real entries as vectors), and read back with pyrekordbox's independent parser (`tests/test_cue_fixture.py`).
+**Not checked against a rekordbox export:** a non-empty rekordbox *memory* list (its header words and order links
+follow the CDJ's own lists and the documentation), a memory *loop*'s status word, and which code goes with which RGB for
+a palette colour (our one palette cue is synthetic). Run `anlz_cues` on a real stick with coloured memory cues to settle
+these. The audio recipe, the spec and the bar and beat arithmetic follow FilHouston's test stick builder in Stijn
+Jacobs' cdj-nxs2-qemu (`scripts/media/make_test_stick.py`), which goes through baken and ffmpeg instead.
+
 ### The buttons
 
 The virtual buttons sit **beside** the picture, never on it. `BROWSE`,
