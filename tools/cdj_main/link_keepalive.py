@@ -1,6 +1,6 @@
 """Announce one more Pro DJ Link device from this machine, so real CDJ-2000s send it their status.
 
-A CDJ-2000 on 4.34 (4.33 with the mod; stock 4.33 not tried) unicasts its status (UDP 50002)
+A CDJ-2000 on 4.34 (stock 4.33 not tried) unicasts its status (UDP 50002)
 only to the peers it took from keep-alives (UDP 50000), and it does not take ShowKontrol, which
 announces itself as device 177 or 190: the decks' keep-alive peer count (byte 0x30) stays at the
 number of players.  A keep-alive with a low device number from the same IP is taken (5, 3 and

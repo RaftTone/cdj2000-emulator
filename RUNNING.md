@@ -1527,8 +1527,7 @@ python -m tools.cdj_main.nxs_vm runs/nxs-b --seconds 600 --lightweight \
 
 ### Real CDJ-2000 decks and ShowKontrol
 
-A real CDJ-2000 on 4.34 (and 4.33 with the CDJ-2000 mod; a stock 4.33 deck has
-not been tried) unicasts its status (UDP 50002) only to the peers it
+A real CDJ-2000 on 4.34 (a stock 4.33 deck has not been tried) unicasts its status (UDP 50002) only to the peers it
 took from keep-alives, and it does not take ShowKontrol (R27 announces itself
 as device 177 or 190): the decks' keep-alive peer count (byte 0x30) stays at
 the number of players, and ShowKontrol says no status packets arrive. A
