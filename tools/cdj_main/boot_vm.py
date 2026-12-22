@@ -399,6 +399,10 @@ def link_hub_args(spec: str | None, model: str = "cdj2000-ethernet") -> list[str
     return ["-netdev", netdev, "-net", f"nic,model={model},netdev=djlink"]
 
 
+class BoardEnded(Exception):
+    """QEMU is gone before the run's end."""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=150,
@@ -1031,6 +1035,8 @@ def main() -> int:
         print((output or "").strip()[-800:])
 
         stop_pokes.set()
+        if board.poll() is not None:
+            raise BoardEnded
         watch = WATCH + [("poked", address, "xp /1wx %#x" % address)
                          for address, _ in args.poke]
         extra = []
@@ -1114,6 +1120,9 @@ def main() -> int:
                 print(f"# pmemsave failed: {staging} was not written")
         mon.sendall(b"quit\n")
         time.sleep(1.5)
+    except BoardEnded:
+        print("\n# MAIN ended by itself (a power cut, CDJ_FLASH_CUT, or a "
+              "crash): nothing to read back")
     finally:
         stop_pokes.set()
         stop_frames.set()
