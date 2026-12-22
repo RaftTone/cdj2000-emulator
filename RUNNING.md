@@ -1615,7 +1615,7 @@ python -m tools.cdj_main.hid_host --port 5990 --panel-port 5984 \
 * Stock identity (08E4:014A): no handshake; the 20-byte input report is read as it
   comes and every change is printed byte by byte with the bits set (`+`) and
   cleared (`-`). The USB-MIDI endpoint's SysEx replies are printed too.
-* NXS2 identity (2B73:0005, the mod's builds): the handshake runs by itself (deck
+* NXS2 identity (2B73:0005): the handshake runs by itself (deck
   0x11, host 0x12, deck 0x13 with its HashA checked against the public recipe,
   host 0x14, deck 0x15) and an all-zero report goes out every 0.4 s from the 0x12
   on. `--handshake off|on` overrides the choice by identity.

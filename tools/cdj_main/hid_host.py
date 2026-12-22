@@ -8,7 +8,7 @@ interface of the M66291GP model) and does what a DJ program does once the deck
 is in CONTROL MODE:
 
 * fetches the HID report descriptor and decodes it (report sizes, usages);
-* with the CDJ-2000NXS2 identity (2B73:0005, the mod's `-hid` profiles) runs the
+* with the CDJ-2000NXS2 identity (2B73:0005) runs the
   Pioneer handshake: deck 0x11 announce, host 0x12 challenge, deck 0x13 reply,
   host 0x14 reply, deck 0x15 ack, then an all-zero keep-alive report every
   0.4 s.  With the stock identity (08E4:014A) there is no handshake: the deck
