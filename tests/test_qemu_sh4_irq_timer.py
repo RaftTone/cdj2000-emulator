@@ -1,6 +1,7 @@
 """Exercise the patched SH-4 INTC and TMU in QEMU without deck firmware."""
 
 from contextlib import contextmanager
+import itertools
 import json
 import os
 from pathlib import Path
@@ -356,6 +357,35 @@ def test_icount_mips_sets_the_guest_instruction_rate(mips, expected):
         # 13.5 MHz TMU ticks against four instructions a turn (+2 to start).
         rate = (4 * turns + 2) / (ticks / 13.5)
         assert rate == pytest.approx(expected, rel=.002)
+
+
+# 162 would hide it: there a TMU tick is 12 instructions to the ps.
+@pytest.mark.parametrize('mips', [None, '173'])
+def test_other_timers_do_not_move_an_interrupt(mips):
+    """qemu-icount-mips-round.patch: TMU0's interrupt comes at the same instruction with and without a TMU1
+    underflow (no interrupt, but it ends an instruction budget) three ticks before it."""
+    # VBR = 0x04000000, SR with MD and RB, BL clear, then _COUNTER_ROM's loop; the handler keeps SPC beside the counter.
+    rom = struct.pack('<12H3I', 0xd005, 0x402e, 0xd005, 0xd106, 0x400e, 0xe000, 0x7001, 0x2102, 0xaffc, 0x0009, 9, 9,
+                      0x04000000, 0x60000000, 0x04002000)
+    handler = struct.pack('<4H', 0x0242, 0x1121, 0xaffe, 0x0009)
+    seen = {}
+    for period, other in itertools.product(range(13490, 13520), (False, True)):
+        with machine(rom, icount='shift=2,sleep=off', env={'CDJ_ICOUNT_MIPS': mips} if mips else None) as (request,
+                                                                                                             execute):
+            request(f'write 0x04000600 {len(handler)} 0x{handler.hex()}')
+            request('writel 0xffd40000 0x04000000')     # TMU0 level 4
+            for base, count, control in ((0xffd80008, period, 0x20), (0xffd80014, period - 3, 0)):
+                request(f'writel {base:#x} {count}')
+                request(f'writel {base + 4:#x} {count}')
+                request(f'writew {base + 8:#x} {control}')
+            request(f'writeb 0xffd80004 {3 if other else 1}')
+            execute('cont')
+            deadline = time.monotonic() + 5
+            while not request('readl 0x04002004'):
+                assert time.monotonic() < deadline, 'no interrupt'
+                time.sleep(.001)
+            seen.setdefault(period, []).append((request('readl 0x04002000'), request('readl 0x04002004')))
+    assert not {p: at for p, at in seen.items() if at[0] != at[1]}
 
 
 def test_icount_mips_refuses_a_bad_rate():

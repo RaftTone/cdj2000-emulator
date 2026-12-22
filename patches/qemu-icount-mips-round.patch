@@ -1,0 +1,20 @@
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -235,7 +235,16 @@
+ int64_t icount_round(int64_t count)
+ {
+     if (icount_ps) {
+-        return (count * 1000 + icount_ps - 1) / icount_ps;
++        /*
++         * To the first instruction at or after the time COUNT ns from now,
++         * and now is a whole instruction, not the rounded ns: from those a
++         * deadline came an instruction late or not, depending on where the
++         * budgets before it had ended.
++         */
++        int64_t now = qatomic_read(&timers_state.qemu_icount);
++
++        return ((icount_to_ns(now) + count) * 1000 + icount_ps - 1) / icount_ps
++               - now;
+     }
+     int shift = qatomic_read(&timers_state.icount_time_shift);
+     return (count + (1 << shift) - 1) >> shift;
