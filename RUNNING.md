@@ -1012,7 +1012,19 @@ its times are what the waits would have made of them. Not in the model: DMA
 taking the bus from the CPU (`CDJ_MAIN_STALL` holds MAIN outright), SDRAM
 refresh, instruction pairing and load latencies, CCR (the caches count as on
 from reset). The waits come out of the instruction budget like code does, so
-runs stay repeatable; `tests/test_qemu_sh4_mem_timing.py` checks each class.
+runs repeat as well as they do without it: MAIN alone to the instruction, the
+two boards, whose co-simulation is not that exact, to 0.01 % of load.
+`tests/test_qemu_sh4_mem_timing.py` checks each class.
+
+Stock 4.33, 324 M/s, WAV from USB (2026-12-22): MAIN's load, idle told by its
+stack, is 4.9 % without and 15.0 % with the waits when a track is loaded, 5.5
+and 16.6 % in play, 5.7 and 17.6 % browsing in play. Two thirds of the busy time
+is waits, half of those instruction-cache misses, so the code that does the work
+runs at about 106 M instructions a second, below the 162 above. Without the
+guessed 6 cycles the 16.6 % would be 10.5 %, with 12 it would be 23 %. No deck has
+confirmed it: the 333 status records a second a deck shows come out either way.
+The idle task polls uncached memory, so it turns about six times slower. A run
+costs QEMU about 1.2 times the CPU time a guest second, counting only 2 times.
 
 **CPU load.** MAIN's idle task spins (on 4.33 in 0x04306100..0x04306aff), so
 the load is the share of instructions outside it, at any rate. The
