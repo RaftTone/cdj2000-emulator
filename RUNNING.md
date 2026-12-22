@@ -969,7 +969,7 @@ The calibration, and why it is a range:
 |---|---|---|
 | CPU | SH7764, SH-4A core, at most 324 MHz (583 Dhrystone MIPS), 32 KB instruction + 32 KB operand cache, 108 MHz SDRAM bus | Renesas' SH7764 announcement (2007) |
 | peripheral clock | 54 MHz: TMU0's 1 ms tick is TCOR 0x34bb + 1 at P-phi/4 | the firmware, `cdj2000_main.c` |
-| core clock | 324 MHz assumed (6 x P-phi, 3 x the bus). The firmware reads FRQCR (0xffc80000) and never writes it, so the ratio comes from the mode pins and no code shows it | the firmware |
+| core clock | 324 MHz: both clock modes the chip has give CPU : SuperHyway : bus : peripheral = 6 : 2 : 2 : 1, so a 54 MHz P-phi leaves no other value | SH7764 hardware manual (R01UH0360JJ0300), table 10.2 |
 | caches | on, copy-back: the application invalidates both (CCR 0x808 at 0x04000818) and turns them on (CCR 0x105 at 0x0400086a); code and the kernel heap (0x05792270..) are in cached P0. About one SDRAM pointer literal in ten is a P2 (uncached) address | the firmware |
 | cycles per instruction | 1.0 at best (dual issue, cache-resident code: the Dhrystone figure), 2.0 at worst (misses to the 108 MHz SDRAM, multiply and load latencies) | estimate |
 | **deck rate** | **162 .. 324 M instructions a second, nominal 216** (1.5 cycles an instruction) | 324 MHz / 2.0 .. 1.0 |
@@ -979,9 +979,40 @@ So the default 250 lies inside the range: a CPU budget measured at 250 is
 optimistic by up to 1.54 x, not by 1.5 .. 2.5 x (that figure assumed a 200 MHz
 core). 162 is the setting for a go / no-go check of a CPU-heavy feature. The
 model is one cost for every instruction: no cycle counts per instruction class,
-no cache misses, no extra wait for an uncached P2 or device access. A real
-measurement on a deck (an idle count over a known stretch) would replace the
-range with a number.
+and no waits for memory unless `CDJ_MAIN_MEM=1` adds them (next paragraph). A
+real measurement on a deck (an idle count over a known stretch) would replace
+the range with a number.
+
+**Memory waits.** `CDJ_MAIN_MEM=1` (`patches/qemu-sh4-mem-timing.patch`, needs
+`--cosim`) charges MAIN for what leaves the CPU core: misses of the two 32 KB
+caches (4-way, 32-byte lines, copy-back), uncached P2 accesses, the DSP's
+window, the flash and the on-chip registers, all but the last on one external
+bus. Set the instruction rate to cache-resident code then, not to the 162 ..
+216 above, which already contain an average miss:
+
+```
+CDJ_ICOUNT_MIPS=324 CDJ_MAIN_MEM=1 python -m tools.cdj_main.boot_vm --cosim ...
+CDJ_ICOUNT_MIPS=324 CDJ_MAIN_MEM_LOG=mem.txt python -m tools.cdj_main.boot_vm --cosim ...   # count only
+```
+
+| access | waits, in 108 MHz bus cycles | from |
+|---|---|---|
+| to the bus and back | 4 + 2 | guess: the manual names the stages, not their length |
+| SDRAM read (a cache miss or a P2 load) | 5 to the first quadword (CL 3), 11 on the bus; another row of the bank 6 more | STR 0x00b80107 and MIM 0x03070241 as the reset code writes them; a single access is a 32-byte burst too (manual 11.7) |
+| SDRAM write, store miss, `pref` | none until the bus is taken: 8 a burst, 11 a line read | the same |
+| DSP window (CS3), 32 bits | read 17, 23 on the bus | CS3WCR 0x0240400a, CS3BCR 0x42424300; no wait for the DSP's RDY |
+| flash (CS0), 16 bits | 11, 12 on the bus | CS0WCR 0x01000209 |
+| on-chip register read | 8 | guess for all: the USB module's figure at 108 MHz (manual 21.3.2) |
+
+`CDJ_MAIN_MEM_LOG=FILE` writes one block a guest second: `T` with the guest
+time and, per class, the accesses and their waits in ns, then a line
+`S STACK TIME WAITS` in ns for each 256 bytes of stack that was running, which
+gives the load of each task. Without `CDJ_MAIN_MEM=1` it charges nothing, and
+its times are what the waits would have made of them. Not in the model: DMA
+taking the bus from the CPU (`CDJ_MAIN_STALL` holds MAIN outright), SDRAM
+refresh, instruction pairing and load latencies, CCR (the caches count as on
+from reset). The waits come out of the instruction budget like code does, so
+runs stay repeatable; `tests/test_qemu_sh4_mem_timing.py` checks each class.
 
 **CPU load.** MAIN's idle task spins (on 4.33 in 0x04306100..0x04306aff), so
 the load is the share of instructions outside it, at any rate. The
