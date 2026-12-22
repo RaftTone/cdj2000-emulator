@@ -68,6 +68,7 @@
 static bool cdj_nxs_profile;
 #include "cdj2000_input.h"
 #include "cdj2000_media_rate.h"
+#include "cdj2000_faults.h"
 #include "cdj_stress.h"
 #include "cdj2000_usb.h"
 #include "cdj2000_usbh.h"
@@ -1286,6 +1287,9 @@ static void cdj_dmac_run(CdjDmacState *dmac, unsigned index)
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, index, channel->sar,
                 channel->dar, channel->tcr, channel->chcr, channel->role);
     }
+    if (cdj_fault_hpi_dma(&channel->chcr, destination)) {
+        return;                 /* DE stays, TE never comes */
+    }
     if (channel->role == CDJ_DMA_PANEL_RX || channel->role == CDJ_DMA_PANEL_TX) {
         channel->armed = true;
         timer_mod(dmac->panel_timer,
@@ -1739,6 +1743,9 @@ static void cdj_periph_write(void *opaque, hwaddr offset, uint64_t value,
     CdjPeriphState *periph = opaque;
     hwaddr address = PERIPH_P4_BASE + offset;
 
+    if (address == CDJ_CS3WCR) {
+        cdj_fault_cs3wcr(value);
+    }
     if (address == periph->last_write && value == periph->last_write_value) {
         periph->write_repeats++;
         return;
@@ -2043,7 +2050,14 @@ static uint64_t cdj_link_flag_read(void *opaque, hwaddr offset, unsigned size)
         if (flag->usb_power) {
             value |= USB_POWER_SENSE_BIT;
         }
+        /* The same bit is the USB STOP key's line, active low (0x28d3cc). */
+        if (cdj_fault_usb_stop_held()) {
+            value &= ~PANEL_PRESENT_BIT;
+        }
         return value;
+    }
+    if (offset == DSP_EVENT_REG - SOC_BLOCK_BASE && cdj_fault_hint_high()) {
+        return flag->reg[offset >> 1] | DSP_EVENT_BIT;
     }
     if (cdj_c6727_wires && offset == DSP_EVENT_REG - SOC_BLOCK_BASE) {
         uint32_t value = flag->reg[offset >> 1] & ~DSP_EVENT_BIT;
@@ -2118,6 +2132,7 @@ static void cdj_link_flag_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset == LINK_FLAG_REG - SOC_BLOCK_BASE) {
         cdj_gui_reset_line(flag->reg[offset >> 1], value);
     }
+    cdj_fault_port_write(SOC_BLOCK_BASE + offset, flag->reg[offset >> 1], value);
     flag->reg[offset >> 1] = value;
     if (size > 2) {
         flag->reg[(offset >> 1) + 1] = value >> 16;
@@ -5830,6 +5845,7 @@ static void cdj2000_main_init(MachineState *machine)
     }
 
     cdj_periph_init(system);
+    cdj_faults_init(system, cdj_nxs_profile);
     if (cdj_nxs_profile) {
         cdj_nxs_iic_init(system);
     }
