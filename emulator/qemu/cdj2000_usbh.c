@@ -23,6 +23,8 @@
 #include "hw/core/sysbus.h"
 #include "hw/sh4/sh.h"
 #include "hw/usb/usb.h"
+#include "qemu/aio.h"
+#include "qemu/main-loop.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/system.h"
@@ -278,6 +280,7 @@ struct CdjUsbhState {
     bool reset_done;                /* USBRST has been through 1 and back */
     bool setup_pending;
     uint64_t packet_id;
+    bool sync;                          /* CDJ_USB_SYNC */
     bool trace;
     bool trace_scsi;                    /* CDJ_USBH_TRACE=scsi */
     bool trace_on_write;                /* =scsi+write: full trace after a WRITE */
@@ -808,6 +811,16 @@ static void cdj_usbh_issue(CdjUsbhState *s, CdjUsbhPipe *p, int pid,
     }
     usb_handle_packet(dev, &p->packet);
     if (p->packet.status == USB_RET_ASYNC) {
+        /*
+         * CDJ_USB_SYNC=1: wait for the image file here, as the SD card's
+         * model does.  Otherwise the data lands at whatever guest time the
+         * host's disk is done, and two runs of one input part there.  Only
+         * for the image: a passed-through device is served elsewhere.
+         */
+        while (s->sync && p->packet.status == USB_RET_ASYNC
+               && object_dynamic_cast(OBJECT(dev), "usb-storage-dev")) {
+            aio_poll(qemu_get_aio_context(), true);
+        }
         return;
     }
     cdj_usbh_packet_done(s, p);
@@ -1887,6 +1900,7 @@ static void cdj_usbh_realize(DeviceState *dev, Error **errp)
     /* CDJ_USBH_TRACE=scsi: only the mass-storage commands and their
        statuses, failures and DMA -- the full trace prints every register
        read, hundreds of megabytes over a stick's library. */
+    s->sync = getenv("CDJ_USB_SYNC") && atoi(getenv("CDJ_USB_SYNC"));
     s->trace_scsi = !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi")
         || !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi+write");
     s->trace_on_write = !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi+write");
