@@ -1382,6 +1382,18 @@ apply. With it:
   back so far); `CDJ_REPORT=1` adds the exit reports;
 - `CDJ_DSP_AUDIO=1` -- the output on a host voice: `-audiodev ...,id=cdj-dsp`
   if one is given, QEMU's default backend otherwise;
+- `CDJ_DSP_WINDOW_TRACE=1` -- research, off by default: one line per MAIN write
+  to the window's control words (`+0x7b00..+0x7d3f`, `+0x8100..+0x813f`), the
+  write counterpart of `CDJ_DSP_READ_TRACE` (which watches the behavioural
+  model's window, not this core's). A line reads `cdj2000-win: +OFFSET size N =
+  VALUE t=SECONDS pc=PC pr=PR`: the value as written, guest time, the storing
+  instruction's `pc` and MAIN's `pr`, so a write names its writer without a gdb
+  watchpoint (those stop the guest at every hit on this RAM). The words MAIN rewrites all
+  the time are left out (98 % of the lines of a stock run: the rate words
+  `+0x7bc0`, `+0x7bc4`, `+0x7bd4`, and the ones rewritten about 333 times a
+  second, `+0x7bc8`, `+0x7bcc`, `+0x7bd0`, `+0x7bdc`, `+0x7c00` and
+  `+0x7c50..+0x7c60`); `CDJ_DSP_WINDOW_TRACE=all` logs them too. Lines go to
+  `qemu-stderr.log`;
 - `CDJ_C6727_SLACK_US=N` -- hold MAIN while the core is more than N us
   behind the virtual clock (at least 50; 0 never holds it). Unset, the slack
   is one 100 us chunk: on the board MAIN reads the DSP's present, and the core
