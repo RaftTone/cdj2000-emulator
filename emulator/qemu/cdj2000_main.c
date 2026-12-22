@@ -3353,11 +3353,31 @@ static void cdj_link_cosim_poll(void *opaque)
     cdj_link_cosim_pump(opaque);
 }
 
+/* A reset of MAIN disarms its receiver and forgets what waited for it. */
+static void cdj_link_rx_reset(void *opaque)
+{
+    CdjLinkState *link = opaque;
+
+    link->control = link->buffer = 0;
+    link->rx_filled = link->queue_count = 0;
+    link->rx_pending = false;
+    cdj_link_cosim_backlog_len = 0;
+}
+
 static void cdj_link_cosim_request(void *opaque, const uint8_t *data,
                                    unsigned len)
 {
     CdjLinkState *link = opaque;
 
+    /*
+     * No receive was ever set up since MAIN's reset: on the board nobody
+     * listens and the message is gone.  Kept, it reached MAIN the moment the
+     * driver armed its first receive, and MAIN took no answer after that: a
+     * GUI speaks by itself after 10 s without a record.
+     */
+    if (!link->buffer) {
+        return;
+    }
     if (len > sizeof(cdj_link_cosim_backlog) - cdj_link_cosim_backlog_len) {
         warn_report_once("cdj2000: co-simulated requests overflowed the "
                          "backlog; the oldest are dropped");
@@ -4984,6 +5004,7 @@ static void cdj_link_board_init(MemoryRegion *system, struct intc_desc *intc)
     tx->done_irq = intc->irqs[CDJ_INTC_LINK_DONE];
     tx->rx_peer = rx;           /* MAIN's answers pace the receive FIFO */
     cdj_cosim_init(cdj_link_cosim_request, cdj_link_cosim_poll, rx);
+    qemu_register_reset(cdj_link_rx_reset, rx);
     cdj_console_init(system, serial_hd(2), intc->irqs[CDJ_INTC_SCIF_RX],
                      intc->irqs[CDJ_INTC_SCIF_TX]);
 }
