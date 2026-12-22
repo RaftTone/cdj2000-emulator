@@ -62,8 +62,10 @@ def test_off_kills_the_whole_group_without_a_word(tmp_path):
     child = None
     try:
         (tmp_path / "boot_vm.pid").write_text(f"{launcher.pid}\n")
-        time.sleep(0.5)
-        child = subprocess.run(["pgrep", "-g", str(launcher.pid)], capture_output=True, text=True).stdout.split()
+        deadline = time.monotonic() + 30        # a busy CI machine is slow to start the child
+        while child is None or (len(child) < 2 and time.monotonic() < deadline):
+            time.sleep(0.05)
+            child = subprocess.run(["pgrep", "-g", str(launcher.pid)], capture_output=True, text=True).stdout.split()
         assert len(child) >= 2
         record = peer_power.power_off(tmp_path, wait=10)
         assert json.loads((tmp_path / "power-off.json").read_text())["pid"] == record["pid"] == launcher.pid
