@@ -234,6 +234,7 @@ static bool dmax_sync(CdjDmax *d, unsigned max, unsigned event,
     bool whole = (entry & EV_SYNC) || (a2 == 0 && a1 <= 1);
     bool done = false;
     uint32_t tcc, *dtcr, lo = UINT32_MAX, hi = 0;
+    unsigned iram = (src >> 28 == 1) + (dst >> 28 == 1);
 
     if (EV_ETYPE(entry) != ETYPE_GENERAL || !a0) {
         return false;
@@ -244,6 +245,7 @@ static bool dmax_sync(CdjDmax *d, unsigned max, unsigned event,
         if (s) {
             dmax_store(d, dst, s, size, port, nport, port_cap, &lo, &hi);
             d->moved += size;
+            d->iram_words += iram;
         }
         if (--a0) {
             src += (int16_t)te[3] * size;
@@ -331,6 +333,12 @@ static bool audio_half_done(CdjDmax *d)
                           ARRAY_SIZE(words))) {
                 break;
             }
+        }
+        if (d->audio_half) {
+            uint32_t *te = &d->max[MAX_AUDIO][PARAM_WORDS + EV_PTE(event_entry(d, MAX_AUDIO, audio_events[i]))];
+
+            d->audio_half(d->chip, i, te[0], te[te[2] & TE_PP ? 7 : 9],
+                          d->audio_deadline_ns);
         }
         if (d->audio_frame) {
             for (k = 0; k + 1 < n; k += 2) {
@@ -428,9 +436,28 @@ void cdj_dmax_tick(CdjDmax *d, int64_t dsp_ns)
     }
 }
 
+int64_t cdj_dmax_hold_left(const CdjDmax *d, int64_t now_ns)
+{
+    int64_t left = -1;
+    unsigned i;
+
+    for (i = 0; i < d->npending; i++) {
+        int64_t at = now_ns - d->pending[i].start_ns;
+
+        if (d->pending[i].hold_ns && at >= 0 && now_ns < d->pending[i].due_ns) {
+            left = MAX(left, d->pending[i].hold_ns - at % d->pending[i].quantum_ns);
+            left = MAX(left, 0);
+        }
+    }
+    return left;
+}
+
 static void dmax_event(CdjDmax *d, unsigned event)
 {
     unsigned max = event_max(d, event);
+    const uint32_t *te = &d->max[max][PARAM_WORDS + EV_PTE(event_entry(d, max, event))];
+    uint32_t src = te[0], dst = te[1];
+    bool scattered = te[3] != 0x00010001;
     uint32_t before0 = d->ctl[CTL_DTCR0], before1 = d->ctl[CTL_DTCR1];
 
     if (!(d->enabled >> event & 1)) {
@@ -438,24 +465,29 @@ static void dmax_event(CdjDmax *d, unsigned event)
     }
     d->moved = 0;
     dmax_sync(d, max, event, NULL, NULL, 0);
-    if (d->bytes_per_us && d->now_ns && d->npending + 2 <= ARRAY_SIZE(d->pending)) {
+    if ((d->bytes_per_us || d->quantum) && d->now_ns && d->npending + 2 <= ARRAY_SIZE(d->pending)) {
         /* The bytes are there now; the completion waits for the engine. */
         int64_t now = d->now_ns(d->chip);
-        int64_t due = MAX(now, d->busy_until_ns[max])
-                      + (int64_t)(d->moved * 1000 / d->bytes_per_us);
+        int64_t start = MAX(now, d->busy_until_ns[max]), due, ns = 1, hold = 0;
         uint32_t new0 = d->ctl[CTL_DTCR0] & ~before0;
         uint32_t new1 = d->ctl[CTL_DTCR1] & ~before1;
 
+        if (d->quantum) {
+            d->quantum(d->chip, src, dst, scattered, &ns, &hold);
+            due = start + (int64_t)d->moved * ns / 64;
+        } else {
+            due = start + (int64_t)(d->moved * 1000 / d->bytes_per_us);
+        }
         d->busy_until_ns[max] = due;
         d->sw_transfers++;
         d->sw_wait_ns += due - now;
         if (new0) {
             d->ctl[CTL_DTCR0] &= ~new0;
-            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, CTL_DTCR0, new0 };
+            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, start, ns, hold, CTL_DTCR0, new0 };
         }
         if (new1) {
             d->ctl[CTL_DTCR1] &= ~new1;
-            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, CTL_DTCR1, new1 };
+            d->pending[d->npending++] = (__typeof__(d->pending[0])){ due, start, ns, hold, CTL_DTCR1, new1 };
         }
     }
     dmax_update_irq(d);
@@ -490,7 +522,11 @@ void cdj_dmax_report(CdjDmax *d)
                     "(the core had not acknowledged the one before)",
                     d->audio_late);
     }
-    if (d->bytes_per_us) {
+    if (d->quantum) {
+        info_report("dmax: %" PRIu64 " software transfers at SPRU795D's rates, "
+                    "%.1f us to completion on average", d->sw_transfers,
+                    d->sw_transfers ? d->sw_wait_ns / 1e3 / d->sw_transfers : 0.0);
+    } else if (d->bytes_per_us) {
         info_report("dmax: %" PRIu64 " software transfers at %u MB/s, %.1f us "
                     "to completion on average", d->sw_transfers,
                     d->bytes_per_us, d->sw_transfers ?

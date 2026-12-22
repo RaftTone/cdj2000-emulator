@@ -36,8 +36,57 @@ static uint64_t halves(int ms, int late_ms, uint64_t *late)
     return d.audio_halves;
 }
 
+static uint8_t sdram[64];
+static uint8_t *one_ram(void *chip, uint32_t addr)
+{
+    (void)chip;
+    return addr - 0x80000000u < sizeof(sdram) ? sdram + (addr - 0x80000000u) : NULL;
+}
+static int64_t at_1000(void *chip) { (void)chip; return 1000; }
+static void stored(void *chip, uint32_t addr, uint32_t len)
+{
+    (void)chip; (void)addr; (void)len;
+}
+static void quantum(void *chip, uint32_t src, uint32_t dst, bool scattered,
+                    int64_t *ns, int64_t *hold_ns)
+{
+    (void)chip; (void)src; (void)dst;
+    assert(!scattered);
+    *ns = 100;
+    *hold_ns = 40;
+}
+
+/* A software transfer in quanta: it holds the SDRAM for the first part of
+ * each 64 bytes, and completes after the last. */
+static void shared_bus(void)
+{
+    static CdjDmax d;
+    uint32_t *te = &d.max[1][0x2000 + 0x40];
+
+    d.set_irq = no_irq;
+    d.ram = one_ram;
+    d.stored = stored;
+    d.now_ns = at_1000;
+    d.quantum = quantum;
+    d.enabled = 1;
+    d.ctl[0x08 / 4] = 1;                                /* DEPR: rising */
+    d.max[1][0x2000] = 1u << 29 | 1u << 22 | 2u << 16 | 0x40 << 8 | 3;
+    te[0] = 0x80000000;
+    te[1] = 0x80000020;
+    te[2] = 1u << 16 | 1u << 8 | 8;                     /* 8 words */
+    te[3] = 0x00010001;
+    cdj_dmax_detr(&d, 1);
+    assert(d.npending == 1 && !d.ctl[0x80 / 4]);
+    assert(cdj_dmax_hold_left(&d, 1010) == 30);
+    assert(cdj_dmax_hold_left(&d, 1045) == 0);
+    assert(cdj_dmax_hold_left(&d, 1050) == -1);         /* 32 bytes: half a quantum */
+    cdj_dmax_tick(&d, 1050);
+    assert(d.ctl[0x80 / 4] == 1);
+}
+
 int main(void)
 {
+    shared_bus();
     const int64_t half = 16 * 1000000000LL / 44100;
     uint64_t on_time, late, n;
 

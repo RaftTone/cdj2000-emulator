@@ -24,6 +24,15 @@ def test_dsp_pace_policy(tmp_path):
     subprocess.run([str(binary)], check=True, timeout=30)
 
 
+def test_c6727_sdram_timing(tmp_path):
+    binary = tmp_path / 'c6727-emif'
+    subprocess.run([_cc(), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-I', str(ROOT / 'emulator/qemu'),
+                    str(ROOT / 'tests/cstub/c6727-emif.c'), '-o', str(binary)],
+                   check=True)
+    subprocess.run([str(binary)], check=True, timeout=30)
+
+
 def test_c6727_mcasp_clock_keeps_time(tmp_path):
     cc = _cc()
     pkg_config = shutil.which('pkg-config')

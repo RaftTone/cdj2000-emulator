@@ -7,6 +7,7 @@
 #include "cdj_dsp_host.h"
 #include "cdj_c6727_dmax.h"
 #include "cdj_c6727_audio.h"
+#include "cdj_c6727_emif.h"
 #include "cdj_dsp_pace.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
@@ -102,6 +103,27 @@
  *                           CDJ_C6727_DMAX_MBPS, =0 keeps it off
  *   CDJ_C6727_DMAX_MBPS=<n>   a software dMAX transfer (the sector copies)
  *                           completes after its bytes at n MB/s
+ *   CDJ_C6727_L1P=1|stale[:<ahead>[:<bridge>]]  the 32 KB program cache
+ *                           (c66x_set_l1p): each line filled costs its EMIF
+ *                           time (cdj_c6727_emif.h) and <bridge> cycles
+ *                           (default 6, a guess: TI gives no number for the
+ *                           crossing), 2 from internal RAM (SPRS268E Table
+ *                           2-5). ahead (default 2): lines the fetch stages
+ *                           have looked up past the one that runs. stale: a
+ *                           cached line runs its old words until replaced or
+ *                           invalidated through L1PISAR/L1PICR
+ *   CDJ_C6727_BUS=1         the memory is shared: software dMAX transfers
+ *                           take SPRU795D's measured times and hold the
+ *                           SDRAM for their bursts (SPRS268E 2.6: the dMAX
+ *                           goes before the CPU), the core's own SDRAM
+ *                           accesses take their EMIF time (or the constants
+ *                           of CDJ_C6727_SDRAM_STALL) and wait for those
+ *                           bursts, and each word the dMAX or MAIN moves
+ *                           from or to internal RAM costs the core a cycle,
+ *                           the most a bank conflict can (2.4)
+ *   CDJ_C6727_LOAD=1        one line per second of audio: the core's busy
+ *                           cycles per McASP half (16 frames), and how many
+ *                           frames into a half the core had filled the next
  */
 
 #define IRAM_BASE       0x10000000u
@@ -123,6 +145,12 @@
 #define MCASP_STRIDE    0x01000000
 #define SPI_CMD_BIT0    (1u << 9)       /* MAIN's command bit 0 */
 #define SPI_CMD_BIT1    (1u << 11)      /* MAIN's command bit 1 */
+
+/* Program cache invalidation (SPRS268E 2.5: address, then count). TI's
+ * documents do not give the count register's bits; an E2E answer does: words
+ * in 15:0, bit 31 all of the cache. */
+#define L1PISAR         0x20000000u
+#define L1PICR          0x20000004u
 
 #define DSPINT_IRQ      6
 
@@ -155,6 +183,26 @@ typedef struct CdjC6727 {
     uint32_t creg9_last;
     DspAddrTable polls;
     uint32_t idle_head, idle_lo, idle_hi;
+
+    /* CDJ_C6727_L1P and CDJ_C6727_BUS */
+    CdjEmif emif;
+    uint64_t emif_free;         /* the cycle the core's last access is done */
+    uint64_t emif_wait;         /* cycles the dMAX kept the core off the SDRAM */
+    unsigned bridge, stall_rd, stall_wr;
+    bool bus;
+    uint32_t l1pisar;
+    uint32_t *l1p_fills, *l1p_victim;   /* per line of IRAM, then SDRAM */
+    uint64_t hpi_words;         /* MAIN's, by its thread */
+    uint64_t hpi_charged, dmax_charged;
+
+    /* CDJ_C6727_LOAD, on the core's thread */
+    uint32_t half_sending[2], half_next[2];
+    int64_t half_start_ns, half_fill_ns;
+    struct {
+        unsigned halves, unfilled, late_stores;
+        uint64_t busy, busy_max, cycle, skipped, fills, fill_cycles, emif_wait;
+        double fill, fill_max;
+    } win;
 
     Notifier exit;
 
@@ -249,6 +297,15 @@ static void dsp_bus_write(void *opaque, uint32_t addr, uint32_t val,
         s->cfg[(addr - CFG_BASE) / 4] = val;
     } else if (addr - DMAX_BASE < DMAX_SIZE) {
         cdj_dmax_write(&s->dmax, addr, val);
+    } else if (addr == EMIF_SDCR) {
+        s->emif.sdcr = val;
+    } else if (addr == EMIF_SDTIMR) {
+        s->emif.sdtimr = val;
+    } else if (addr == L1PISAR) {
+        s->l1pisar = val;
+    } else if (addr == L1PICR) {
+        c66x_l1p_invalidate(s->host.core, s->l1pisar,
+                            val >> 31 ? 0 : (val & 0xFFFF) * 4);
     } else {
         cdj_dsp_mcasp_write(&s->mcasps, addr, val);
         cdj_dmax_audio_tx(&s->dmax,
@@ -382,6 +439,242 @@ static int64_t dmax_now_ns(void *opaque)
                                     s->host.cycles_per_chunk);
 }
 
+/*
+ * The core needs @bytes of SDRAM now: the cycles until it has them. It waits
+ * for its own access before (two in one packet), then for the dMAX's burst;
+ * with a transfer running its rows are taken to be closed each time.
+ */
+static unsigned emif_access(CdjC6727 *s, uint32_t addr, unsigned bytes,
+                            int write, unsigned constant)
+{
+    uint64_t now = c66x_get_cycle(s->host.core);
+    uint64_t from = MAX(now, s->emif_free), end = from;
+
+    if (s->bus && s->dmax.npending) {
+        int64_t ns = dmax_now_ns(s)
+                     + (from - now) * CDJ_DSP_CHUNK_NS / s->host.cycles_per_chunk;
+        int64_t left = cdj_dmax_hold_left(&s->dmax, ns);
+
+        if (left >= 0) {
+            unsigned n = left * s->host.cycles_per_chunk / CDJ_DSP_CHUNK_NS;
+
+            end += n;
+            s->emif_wait += n;
+            memset(s->emif.row, 0, sizeof(s->emif.row));
+        }
+    }
+    end += constant ? constant
+         : cdj_emif_clocks(&s->emif, addr, bytes, write) * EMIF_CPU_CYCLES
+           + s->bridge;
+    s->emif_free = end;
+    return end - from;
+}
+
+static unsigned data_wait(void *opaque, uint32_t addr, int write)
+{
+    CdjC6727 *s = opaque;
+
+    /* shortcut: the core does not say the size, so an LDDW counts as a word
+     * (2 of its 4 beats missing, 6 cycles); pass the size if doubleword SDRAM
+     * loops matter. */
+    return emif_access(s, addr, 4, write, write ? s->stall_wr : s->stall_rd);
+}
+
+#define L1P_IRAM_LINES  (IRAM_SIZE / 32)
+#define L1P_STAT_LINES  (L1P_IRAM_LINES + 1 * MiB / 32) /* code is in the first MiB */
+
+static uint32_t l1p_stat_addr(unsigned i)
+{
+    return i < L1P_IRAM_LINES ? IRAM_BASE + i * 32
+                              : SDRAM_BASE + (i - L1P_IRAM_LINES) * 32;
+}
+
+static unsigned l1p_fill(void *opaque, uint32_t line, uint32_t victim)
+{
+    CdjC6727 *s = opaque;
+    bool iram = line - IRAM_BASE < IRAM_SIZE;
+    uint32_t i = iram ? (line - IRAM_BASE) / 32
+                      : L1P_IRAM_LINES + (line - SDRAM_BASE) / 32;
+
+    if (i < L1P_STAT_LINES) {
+        s->l1p_fills[i]++;
+        s->l1p_victim[i] = victim;
+    }
+    return iram ? 2 : emif_access(s, line, 32, 0, 0);
+}
+
+static int l1p_by_fills(const void *a, const void *b)
+{
+    uint32_t x = c6727.l1p_fills[*(const unsigned *)a];
+    uint32_t y = c6727.l1p_fills[*(const unsigned *)b];
+
+    return (x < y) - (x > y);
+}
+
+static void l1p_report(CdjC6727 *s)
+{
+    g_autofree unsigned *order = g_new(unsigned, L1P_STAT_LINES);
+    c66x_l1p_stats l;
+    unsigned i;
+
+    c66x_get_l1p(s->host.core, &l);
+    info_report("c6727.l1p: %" PRIu64 " fetch packets entered, %" PRIu64
+                " fills, %" PRIu64 " cycles, %" PRIu64 " stale lines run",
+                l.fetches, l.fills, l.cycles, l.stale);
+    for (i = 0; i < L1P_STAT_LINES; i++) {
+        order[i] = i;
+    }
+    qsort(order, L1P_STAT_LINES, sizeof(*order), l1p_by_fills);
+    for (i = 0; i < 256 && s->l1p_fills[order[i]] > 1; i++) {
+        info_report("c6727.l1p: line 0x%08x filled %u times, last over 0x%08x",
+                    l1p_stat_addr(order[i]), s->l1p_fills[order[i]],
+                    s->l1p_victim[order[i]]);
+    }
+}
+
+static void dmax_quantum(void *opaque, uint32_t src, uint32_t dst,
+                         bool scattered, int64_t *ns, int64_t *hold_ns)
+{
+    CdjC6727 *s = opaque;
+    bool from = src - SDRAM_BASE < SDRAM_SIZE, to = dst - SDRAM_BASE < SDRAM_SIZE;
+
+    *ns = (int64_t)cdj_dmax_quantum_cycles(from, to, scattered)
+          * CDJ_DSP_CHUNK_NS / s->host.cycles_per_chunk;
+    *hold_ns = from || to
+        ? (int64_t)cdj_dmax_quantum_hold(&s->emif, from, scattered)
+          * EMIF_CPU_CYCLES * CDJ_DSP_CHUNK_NS / s->host.cycles_per_chunk : 0;
+}
+
+static bool in_half(const uint32_t *half, uint32_t addr)
+{
+    /* 16 frames, two channels, a word each (cdj_c6727_dmax.c). */
+    return addr - half[0] < 128 || addr - half[1] < 128;
+}
+
+static void load_store(c66x_core *core, void *opaque, uint32_t addr,
+                       uint32_t val, unsigned size)
+{
+    CdjC6727 *s = opaque;
+
+    if (in_half(s->half_next, addr)) {
+        s->half_fill_ns = dmax_now_ns(s);
+    } else if (in_half(s->half_sending, addr)) {
+        s->win.late_stores++;
+    }
+}
+
+static void load_line(CdjC6727 *s)
+{
+    c66x_l1p_stats l;
+
+    c66x_get_l1p(s->host.core, &l);
+    fprintf(stderr, "c6727.load: t=%.3f busy %.1f %% of a half, at most %.1f %%;"
+            " filled %.1f frames in, at most %.1f; %u not filled, %u stores into"
+            " the half going out, %" PRIu64 " McASP halves late; per half %.1f"
+            " line fills, %.0f cycles, %.0f waiting for the dMAX\n",
+            s->half_start_ns / 1e9,
+            100.0 * s->win.busy / s->win.halves / s->win.cycle,
+            100.0 * s->win.busy_max / s->win.cycle,
+            s->win.fill / s->win.halves, s->win.fill_max, s->win.unfilled,
+            s->win.late_stores, s->dmax.audio_late,
+            (double)(l.fills - s->win.fills) / s->win.halves,
+            (double)(l.cycles - s->win.fill_cycles) / s->win.halves,
+            (double)(s->emif_wait - s->win.emif_wait) / s->win.halves);
+    s->win.fills = l.fills;
+    s->win.fill_cycles = l.cycles;
+    s->win.emif_wait = s->emif_wait;
+}
+
+static void load_half(void *opaque, unsigned mcasp, uint32_t sending,
+                      uint32_t next, int64_t start_ns)
+{
+    CdjC6727 *s = opaque;
+    static uint64_t last_cycle, last_skipped;
+    uint64_t cycle, busy;
+
+    s->half_sending[mcasp] = sending;
+    s->half_next[mcasp] = next;
+    if (mcasp == 0) {
+        return;                 /* both go together, McASP1 first */
+    }
+    cycle = c66x_get_cycle(s->host.core);
+    busy = cycle - last_cycle - (s->host.idle_skipped - last_skipped);
+    if (s->half_start_ns && last_cycle && cycle > last_cycle) {
+        double fill = (s->half_fill_ns - s->half_start_ns) * 44100 / 1e9;
+
+        s->win.cycle = s->host.cycles_per_chunk * 16.0 / 44100 * 1e9 / CDJ_DSP_CHUNK_NS;
+        s->win.halves++;
+        s->win.busy += busy;
+        s->win.busy_max = MAX(s->win.busy_max, busy);
+        if (s->half_fill_ns) {
+            s->win.fill += fill;
+            s->win.fill_max = MAX(s->win.fill_max, fill);
+        } else {
+            s->win.unfilled++;
+        }
+        if (s->win.halves == 2756) {
+            load_line(s);
+            s->win.halves = s->win.unfilled = s->win.late_stores = 0;
+            s->win.busy = s->win.busy_max = 0;
+            s->win.fill = s->win.fill_max = 0;
+        }
+    }
+    last_cycle = cycle;
+    last_skipped = s->host.idle_skipped;
+    s->half_start_ns = start_ns;
+    s->half_fill_ns = 0;
+    c66x_watch_writes(s->host.core, MIN(MIN(sending, next), MIN(s->half_sending[0], s->half_next[0])),
+                      MAX(MAX(sending, next), MAX(s->half_sending[0], s->half_next[0])) + 127,
+                      load_store, s);
+}
+
+/* CDJ_C6727_BUS: the words moved in internal RAM since the last slice. */
+static void bus_charge(CdjC6727 *s)
+{
+    uint64_t hpi = qatomic_read(&s->hpi_words);
+
+    c66x_add_stall(s->host.core, hpi - s->hpi_charged
+                                 + s->dmax.iram_words - s->dmax_charged);
+    s->hpi_charged = hpi;
+    s->dmax_charged = s->dmax.iram_words;
+}
+
+static bool env_on(const char *name)
+{
+    const char *v = getenv(name);
+
+    return v && *v && strcmp(v, "0");
+}
+
+static void l1p_attach(CdjC6727 *s, c66x_core *core)
+{
+    const char *v = getenv("CDJ_C6727_L1P");
+    unsigned ahead = 2, bridge = 6;
+    g_auto(GStrv) f = NULL;
+
+    s->emif = (CdjEmif){ EMIF_SDCR_CDJ, EMIF_SDTIMR_CDJ, { 0 } };
+    s->bridge = bridge;
+    if (!env_on("CDJ_C6727_L1P")) {
+        return;
+    }
+    f = g_strsplit(v, ":", 0);
+    if ((strcmp(f[0], "1") && strcmp(f[0], "stale"))
+        || (f[1] && (sscanf(f[1], "%u", &ahead) != 1
+                     || (f[2] && sscanf(f[2], "%u", &bridge) != 1)))) {
+        warn_report("c6727: CDJ_C6727_L1P=%s: want 1 or stale[:ahead[:bridge]]", v);
+        return;
+    }
+    s->bridge = bridge;
+    g_free(s->l1p_fills);
+    g_free(s->l1p_victim);
+    s->l1p_fills = g_new0(uint32_t, L1P_STAT_LINES);
+    s->l1p_victim = g_new0(uint32_t, L1P_STAT_LINES);
+    c66x_set_l1p(core, ahead, !strcmp(f[0], "stale"), l1p_fill, s);
+    info_report("c6727: program cache on, %s lines, %u looked up ahead, "
+                "%u cycles of bridge", f[0][0] == 's' ? "stale" : "coherent",
+                ahead, bridge);
+}
+
 static unsigned dump_sdram_bytes(void)
 {
     const char *mb = getenv("CDJ_HPI_DUMP_SDRAM");
@@ -499,6 +792,9 @@ static void dmax_after_slice(void *opaque)
 
     cdj_dmax_tick(&s->dmax, now);
     cdj_dmax_audio_run(&s->dmax, now);
+    if (s->bus) {
+        bus_charge(s);
+    }
 }
 
 /* A core on the chip's RAM, as the boot leaves it before the first cycle. */
@@ -509,10 +805,13 @@ static void dsp_attach(CdjC6727 *s)
     unsigned rd = 0, wr = 0;
     bool stall = st && *st && sscanf(st, "%u:%u", &rd, &wr) == 2 && (rd || wr);
 
-    /* Compiled code is not charged wait states: the interpreter runs all. */
-    if (stall && (getenv("C66X_JIT") || getenv("C66X_JIT_AUTO"))) {
-        warn_report("c6727: CDJ_C6727_SDRAM_STALL turns compiled code "
-                    "(C66X_JIT, C66X_JIT_AUTO) off");
+    /* Compiled code is not charged wait states or line fills: the
+     * interpreter runs all. */
+    if ((stall || s->bus || env_on("CDJ_C6727_L1P"))
+        && (getenv("C66X_JIT") || getenv("C66X_JIT_AUTO"))) {
+        warn_report("c6727: CDJ_C6727_SDRAM_STALL, CDJ_C6727_L1P and "
+                    "CDJ_C6727_BUS turn compiled code (C66X_JIT, "
+                    "C66X_JIT_AUTO) off");
         g_unsetenv("C66X_JIT");
         g_unsetenv("C66X_JIT_AUTO");
     }
@@ -541,7 +840,13 @@ static void dsp_attach(CdjC6727 *s)
         c66x_check_write_ports(core, 1);
     }
 
-    if (stall) {
+    l1p_attach(s, core);
+    if (s->bus) {
+        s->stall_rd = stall ? rd : 0;
+        s->stall_wr = stall ? wr : 0;
+        c66x_set_mem_wait(core, SDRAM_BASE, SDRAM_BASE + SDRAM_SIZE - 1, data_wait, s);
+        info_report("c6727: the core shares its memory with the dMAX and the HPI");
+    } else if (stall) {
         c66x_set_mem_stall(core, SDRAM_BASE, SDRAM_BASE + SDRAM_SIZE - 1, rd, wr);
         info_report("c6727: SDRAM wait states %u per read, %u per write", rd, wr);
     } else if (st && *st && strcmp(st, "0")) {
@@ -598,6 +903,7 @@ static uint64_t hpi_read(void *opaque, hwaddr off, unsigned size)
         val &= (1u << size * 8) - 1;
     }
     s->win_reads++;
+    qatomic_set(&s->hpi_words, s->hpi_words + 1);
     cdj_dsp_count(&s->polls, addr, val);
     return val;
 }
@@ -658,6 +964,7 @@ static void hpi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     addr = hpi_page(s) + (off - WIN_OFF);
     s->win_writes++;
+    qatomic_set(&s->hpi_words, s->hpi_words + 1);
     window_write_trace(off - WIN_OFF, val, size);
     if (size < 4) {
         shift = (addr & 3) * 8;
@@ -718,6 +1025,16 @@ static void c6727_exit_report(Notifier *n, void *data)
                         "%" PRIu64 " wait cycles", ms.reads, ms.writes,
                         ms.cycles);
         }
+    }
+    if (s->host.core && s->l1p_fills) {
+        l1p_report(s);
+    }
+    if (s->host.core && s->bus) {
+        info_report("c6727: %" PRIu64 " cycles waiting for the dMAX's SDRAM "
+                    "bursts, %" PRIu64 " for %" PRIu64 " HPI and %" PRIu64
+                    " dMAX words in internal RAM", s->emif_wait,
+                    s->hpi_charged + s->dmax_charged, s->hpi_charged,
+                    s->dmax_charged);
     }
     if (s->host.core && getenv("CDJ_C6727_WPORT")) {
         info_report("c6727: %" PRIu64 " write-port conflicts",
@@ -839,15 +1156,23 @@ const CdjDspWires *cdj_c6727_init(MemoryRegion *sysmem, hwaddr hpi_base)
 
         s->dmax.strict = strict && *strict && strcmp(strict, "0");
         s->dmax.bytes_per_us = mbps ? atoi(mbps) : 0;
-        if (s->dmax.strict || s->dmax.bytes_per_us) {
+        s->bus = env_on("CDJ_C6727_BUS");
+        if (s->bus) {
+            s->dmax.quantum = dmax_quantum;
+        }
+        if (s->dmax.strict || s->dmax.bytes_per_us || s->bus) {
             s->host.after_slice = dmax_after_slice;
+        }
+        if (env_on("CDJ_C6727_LOAD")) {
+            s->dmax.audio_half = load_half;
         }
     }
     {
         /* The copy-wait loop at 0x80037FC8 must take the completion
          * interrupt once the copy takes time (c66x_irq_after_branch). */
         const char *iab = getenv("CDJ_C6727_IRQ_AFTER_BRANCH");
-        bool on = iab && *iab ? strcmp(iab, "0") != 0 : s->dmax.bytes_per_us != 0;
+        bool on = iab && *iab ? strcmp(iab, "0") != 0
+                                : s->dmax.bytes_per_us != 0 || s->bus;
 
         c66x_irq_after_branch(NULL, on);
         if (on) {

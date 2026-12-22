@@ -1575,17 +1575,27 @@ All off by default; each reports at exit with `CDJ_REPORT=1`.
 | `CDJ_HPI_DUMP=DIR` | `iram.bin` and `sdram.bin` at exit (also without `CDJ_REPORT`). `CDJ_HPI_DUMP_SDRAM=MiB` dumps more than the first MiB. |
 | `CDJ_HPI_DUMP_AT=PC` or `SECONDS`, comma-separated | the same dump into DIR (`iram-N.bin`, `sdram-N.bin`) the first time the core reaches PC, or the DSP clock reaches the guest second; the run goes on. |
 | `CDJ_C6727_WPORT=1` | counts two results landing through one unit's write port, or into one register, in the same cycle, and logs the first 32 pairs (the silicon's result is not specified). Load data and compiled code are not checked. |
-| `CDJ_C6727_SDRAM_STALL=READ:WRITE` | wait states per SDRAM access (the C6727 has no data cache): the pipeline freezes, so only time moves. Turns `C66X_JIT` off. |
+| `CDJ_C6727_SDRAM_STALL=READ:WRITE` | constant wait states per SDRAM access (the C6727 has no data cache): the pipeline freezes, so only time moves. Turns `C66X_JIT` off. |
 | `CDJ_C6727_MCASP_STRICT=1` | the McASP keeps its own clock: a half goes out at its deadline whether or not the core acknowledged the one before (counted as late), COUNT2 of the active count word counts frames down between deadlines, and the core runs in 2000-cycle slices with the dMAX served after each. |
 | `CDJ_C6727_DMAX_MBPS=N` | a software dMAX transfer's completion (TCC, interrupt) comes after its bytes at N MB/s, one transfer at a time per engine; the data is copied at once. Turns `CDJ_C6727_IRQ_AFTER_BRANCH` on. |
+| `CDJ_C6727_L1P=1` or `stale`, then `[:AHEAD[:BRIDGE]]` | the chip's program cache: 32 KB, direct mapped, 32-byte lines, with real tags (SPRS268E 2.5). A line that is not there freezes the core for its fill: from SDRAM the EMIF clocks of the timing the program itself writes to SDCR and SDTIMR (4.33: a 16-bit bus, 19 or 23 EMIF clocks of three core cycles each), plus BRIDGE cycles (6, a guess), from internal RAM 2. AHEAD (2, 1 to 4): how many lines past the running one the fetch stages have looked up. With `stale` a cached line runs the words it was filled with until it is replaced or the program invalidates it (L1PISAR, L1PICR); the first 32 such fetches are logged. At exit: fills, cycles, and the lines filled most, each with the line it last replaced. Turns `C66X_JIT` off. |
+| `CDJ_C6727_BUS=1` | the core shares its memory: software dMAX transfers take the times TI measured (SPRU795D Tables 4-1 to 4-15) and hold the SDRAM for their bursts, the core's own SDRAM accesses take their EMIF time (or the constants of `CDJ_C6727_SDRAM_STALL`) and wait for those bursts, as line fills do, and each word the dMAX or MAIN moves in internal RAM costs the core one cycle (the upper bound of a bank conflict). In place of `CDJ_C6727_DMAX_MBPS`. Turns `C66X_JIT` off and `CDJ_C6727_IRQ_AFTER_BRANCH` on. |
+| `CDJ_C6727_LOAD=1` | one line per second of audio: the core's busy share of a McASP half (16 frames, 362.8 us), how many of the 16 frames had gone out when the core stored the last sample of the next half, halves it did not fill or stored into while they went out, and the line fills per half. |
 | `CDJ_C6727_IRQ_AFTER_BRANCH=1` | take an interrupt as soon as no branch is in flight, instead of five packets after the last branch. The stock waits for a sector copy in a loop (0x80037FC8) whose branches never leave five free packets, so under the stricter rule a copy that takes time never completes. `=0` keeps the stricter rule with `CDJ_C6727_DMAX_MBPS`. |
 | `CDJ_C6727_MHZ=N` | the core clock (default 300). |
 
 A run with the deck's figures, for instance:
 
 ```
---env CDJ_C6727_MCASP_STRICT=1 --env CDJ_C6727_SDRAM_STALL=40:10 --env CDJ_C6727_DMAX_MBPS=150
+--env CDJ_C6727_MCASP_STRICT=1 --env CDJ_C6727_L1P=stale --env CDJ_C6727_BUS=1 \
+    --env CDJ_C6727_MHZ=271 --env CDJ_C6727_LOAD=1
 ```
+
+271 MHz is what the 4.33 program sets the PLL to if the DSP's clock input is
+16.9344 MHz (384 x 44.1 kHz): PLLM 16, and its SDRAM refresh count (705) is the
+usual 7.8 us at a third of that. Not modelled: SDRAM refresh (under 1 %), the
+crossbar's own latency beyond BRIDGE, and which fetches past a taken branch the
+chip drops.
 
 #### The behavioural DSP model's limits
 
