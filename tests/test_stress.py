@@ -129,3 +129,9 @@ def test_a_typo_stops_the_board(tmp_path, variable, value, message):
     done = board_exit(tmp_path, {variable: value})
     assert done.returncode != 0
     assert message in done.stderr
+
+
+def test_a_typo_in_the_dsp_lag_stops_the_board(tmp_path):
+    done = board_exit(tmp_path, {"CDJ_DSP_CORE": "c6727", "CDJ_C6727_LAG_US": "2ms"})
+    assert done.returncode != 0
+    assert "CDJ_C6727_LAG_US: not a number of microseconds" in done.stderr

@@ -1438,7 +1438,7 @@ python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRE
 | `CDJ_SD_LATENCY_US`, `CDJ_USB_LATENCY_US` | each read command (CMD17/CMD18, READ(10)) waits a further 0..N us, uniform, before its first data reaches the driver; on top of `CDJ_*_READ_BPS` | 1000 | 3000 |
 | `CDJ_SD_STALL`, `CDJ_USB_STALL` | `EVERY:MS`: one read command in EVERY, on average, waits a further 1..MS ms: the pause of a worn card or a stick's garbage collection. Each stall prints a line: `cdj2000-usb: stress: read READ(10) block B xN stalled MS ms t=T` | 200:20 | 50:150 |
 | `CDJ_MAIN_STALL` | `EVERY_US:MAX_US[:any]`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. A stall waits until MAIN could take an interrupt of the highest level (SR.BL clear, IMASK below 15); `:any` stalls anywhere. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
-| `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 1 ms is raised to that | 2000 | 25000 |
+| `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 0.1 ms (one chunk) is raised to that | 2000 | 25000 |
 | `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
 | `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
 
@@ -1446,7 +1446,8 @@ No preset sets a media read rate: none has been measured on a deck
 (see "Media read speed"), so set `CDJ_SD_READ_BPS` / `CDJ_USB_READ_BPS`
 yourself for a slow medium. A value that does not parse stops the board, as
 for the rates: a stress run that quietly ran without stress reads like a
-clean one.
+clean one. (The two older switches in the table, `CDJ_C6727_SLACK_US` and
+`CDJ_LINK_TX_US`, are not checked: a typo there reads as 0.)
 
 What the board prints: one line with the level, the seed and every knob in
 effect, presets marked (`cdj2000-stress: heavy, seed 7: CDJ_SD_LATENCY_US=3000
