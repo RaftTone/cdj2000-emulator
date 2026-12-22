@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later
- * Write-port conflicts (c66x_check_write_ports), the KEY SHIFT case of NEW
- * FIRMWARE 1.2-test19: a 4-cycle intsp on .L1 and a "zero .L1" (sub .L1)
+ * Write-port conflicts (c66x_check_write_ports), as seen in a real resampler
+ * loop: a 4-cycle intsp on .L1 and a "zero .L1" (sub .L1)
  * three packets later land through the .L1 port in one cycle, which the
  * core let pass; through .S1 they do not meet; two units writing one
  * register in one cycle are a conflict too.
