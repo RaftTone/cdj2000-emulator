@@ -142,6 +142,9 @@ static struct {
     const char *shm_path;
     int64_t spin;                       /* ns to look before sleeping */
 } cs = { .listen_fd = -1, .fd = -1 };
+    int64_t drop_from;                  /* ns; -1 = every request arrives */
+    uint64_t dropped;
+} cs = { .listen_fd = -1, .fd = -1, .drop_from = -1 };
 
 bool cdj_cosim_active(void)
 {
@@ -285,6 +288,10 @@ static void cosim_parse(void)
             break;
         }
         if (type == COSIM_REQUEST && len && !cosim_cut(CUT_REQUESTS, t)) {
+        if (type == COSIM_REQUEST && len && cs.drop_from >= 0
+            && t >= cs.drop_from) {
+            cs.dropped++;
+        } else if (type == COSIM_REQUEST && len) {
             CosimDue *due = g_malloc(sizeof(*due) + len);
 
             due->due = t + cs.quantum;
@@ -383,6 +390,10 @@ static void cosim_census(int64_t now)
             " (%.1f s of wall clock) records %" PRIu64 " requests %" PRIu64
             " gui at t=%.6f\n", now / 1e9, cs.steps, cs.waits,
             cs.wait_wall_ns / 1e9, cs.records, cs.requests, cs.peer / 1e9);
+    if (cs.drop_from >= 0) {
+        fprintf(stderr, "cdj2000-cosim: t=%.3f %" PRIu64 " requests dropped\n",
+                now / 1e9, cs.dropped);
+    }
 }
 
 /* The GUI's HELLO, before anything is sent: a payload says it has mapped the
@@ -624,6 +635,7 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     const char *census = getenv("CDJ_COSIM_CENSUS");
     const char *shm = getenv("CDJ_COSIM_SHM");
     const char *spin = getenv("CDJ_COSIM_SPIN_US");
+    const char *drop = getenv("CDJ_COSIM_DROP_REQUESTS_FROM_S");
     struct sockaddr_in address = { .sin_family = AF_INET };
     int one = 1;
 
@@ -638,6 +650,17 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     }
     cs.census_every = (int64_t)((census && *census ? strtod(census, NULL)
                                  : 10.0) * NANOSECONDS_PER_SECOND);
+    /* The GUI -> MAIN half of the cable is open from this guest second on. */
+    if (drop && *drop) {
+        char *end;
+
+        cs.drop_from = (int64_t)(strtod(drop, &end) * NANOSECONDS_PER_SECOND);
+        if (end == drop || *end || cs.drop_from < 0) {
+            fprintf(stderr, "cdj2000-cosim: CDJ_COSIM_DROP_REQUESTS_FROM_S=%s: "
+                    "not a time in seconds\n", drop);
+            exit(1);
+        }
+    }
     cs.sink = sink;
     cs.poll = poll;
     cs.sink_opaque = opaque;
