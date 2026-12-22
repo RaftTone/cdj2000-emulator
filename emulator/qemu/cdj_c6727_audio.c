@@ -29,13 +29,27 @@
  *   still leaves a WAV file. (This tap is ours, not cdj-nxs2-qemu's.) Its first
  *   frame and every 10 s of frames log the virtual clock ("PCM tap frame N
  *   at t=..."), to put the file on the same time line as the panel presses.
+ *
+ * CDJ_DSP_SPDIF_TAP=<file.wav>
+ *   The same for McASP2, the S/PDIF transmitter: every frame the DSP sends to
+ *   the coaxial digital out, same file format, same clock, same log lines
+ *   ("S/PDIF tap frame N ..."). With both taps set, the analog and the
+ *   digital out of one run can be compared frame for frame (the stock sends
+ *   the same samples to both). Off unless the variable is set.
  */
 #define DAC_MCASP       1
+#define SPDIF_MCASP     2
+
+typedef struct Tap {
+    Notifier exit;
+    FILE *f;
+    uint64_t frames;
+    const char *name;           /* "PCM" or "S/PDIF", for the log lines */
+} Tap;
 
 static CdjHostAudio *sink;
-static FILE *tap;
-static uint64_t tap_frames;
-static Notifier tap_exit;
+static Tap dac_tap = { .name = "PCM" };
+static Tap spdif_tap = { .name = "S/PDIF" };
 
 static void tap_header(FILE *f, uint64_t frames)
 {
@@ -51,12 +65,51 @@ static void tap_header(FILE *f, uint64_t frames)
 
 static void tap_close(Notifier *n, void *data)
 {
-    if (tap) {
-        tap_header(tap, tap_frames);
-        fclose(tap);
-        tap = NULL;
-        info_report("dsp: PCM tap closed, %" PRIu64 " frames (%.3f s of DSP time)",
-                    tap_frames, tap_frames / 44100.0);
+    Tap *t = container_of(n, Tap, exit);
+
+    if (t->f) {
+        tap_header(t->f, t->frames);
+        fclose(t->f);
+        t->f = NULL;
+        info_report("dsp: %s tap closed, %" PRIu64 " frames (%.3f s of DSP time)",
+                    t->name, t->frames, t->frames / 44100.0);
+    }
+}
+
+static void tap_open(Tap *t, const char *var)
+{
+    const char *path = getenv(var);
+
+    if (!path || !*path) {
+        return;
+    }
+    t->f = fopen(path, "wb");
+    if (!t->f) {
+        warn_report("dsp: cannot open %s %s", var, path);
+        return;
+    }
+    tap_header(t->f, 0);
+    fflush(t->f);
+    t->exit.notify = tap_close;
+    qemu_add_exit_notifier(&t->exit);
+    info_report("dsp: %s tap -> %s", t->name, path);
+}
+
+static void tap_frame(Tap *t, uint32_t left, uint32_t right)
+{
+    uint8_t f[4];
+
+    stw_le_p(f, (int32_t)left >> 16);
+    stw_le_p(f + 2, (int32_t)right >> 16);
+    fwrite(f, 1, sizeof(f), t->f);
+    if (t->frames % 441000 == 0) {
+        info_report("dsp: %s tap frame %" PRIu64 " at t=%.6f", t->name,
+                    t->frames, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+    }
+    if (++t->frames % 44100 == 0) {
+        tap_header(t->f, t->frames);
+        fseek(t->f, 0, SEEK_END);
+        fflush(t->f);
     }
 }
 static uint32_t left_word;
@@ -75,40 +128,18 @@ void cdj_dsp_audio_arm(void)
                   .lag_min = 12000, .lag_max = 24000 },
     };
 
-    const char *path = getenv("CDJ_DSP_PCM_TAP");
-
     sink = cdj_host_audio_open(&cfg);
-    if (path && *path) {
-        tap = fopen(path, "wb");
-        if (!tap) {
-            warn_report("dsp: cannot open CDJ_DSP_PCM_TAP %s", path);
-        } else {
-            tap_header(tap, 0);
-            fflush(tap);
-            tap_exit.notify = tap_close;
-            qemu_add_exit_notifier(&tap_exit);
-            info_report("dsp: PCM tap -> %s", path);
-        }
-    }
+    tap_open(&dac_tap, "CDJ_DSP_PCM_TAP");
+    tap_open(&spdif_tap, "CDJ_DSP_SPDIF_TAP");
 }
 
 void cdj_dsp_audio_frame(unsigned mcasp, uint32_t left, uint32_t right)
 {
-    if (tap && mcasp == DAC_MCASP) {
-        uint8_t f[4];
-
-        stw_le_p(f, (int32_t)left >> 16);
-        stw_le_p(f + 2, (int32_t)right >> 16);
-        fwrite(f, 1, sizeof(f), tap);
-        if (tap_frames % 441000 == 0) {
-            info_report("dsp: PCM tap frame %" PRIu64 " at t=%.6f", tap_frames,
-                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
-        }
-        if (++tap_frames % 44100 == 0) {
-            tap_header(tap, tap_frames);
-            fseek(tap, 0, SEEK_END);
-            fflush(tap);
-        }
+    if (dac_tap.f && mcasp == DAC_MCASP) {
+        tap_frame(&dac_tap, left, right);
+    }
+    if (spdif_tap.f && mcasp == SPDIF_MCASP) {
+        tap_frame(&spdif_tap, left, right);
     }
     if (sink && mcasp == DAC_MCASP) {
         cdj_host_audio_put(sink, (int32_t)left >> 16, (int32_t)right >> 16);
