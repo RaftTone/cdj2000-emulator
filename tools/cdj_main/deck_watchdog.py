@@ -16,7 +16,7 @@ A real deck that "freezes" can be four different things, and a tester only sees 
                   another deck's promise in a --sync hub (a stalled peer, not this deck);
 * dead            the QEMU process is gone.
 
-Only signals the emulator already has are used, so it works on stock 4.33 and on a mod build alike:
+Only signals the emulator already has are used, so any MAIN firmware will do:
 the co-simulation census in qemu.err (MAIN's guest time, the GUI's, the GUI records), the DSP event counter
 in qemu.err, the GUI frame file, the frames of this deck in the hub's link.pcap, the HMP monitor (PORT+1) for
 "running" or "paused" (boot_vm holds the one monitor connection while it runs, so a silent monitor
@@ -289,7 +289,7 @@ def main(argv=None) -> int:
     p.add_argument("--window", type=float, default=20, help="wall seconds to watch (default 20)")
     p.add_argument("--pc-samples", type=int, default=5, help="MAIN pc samples over gdb (0 = none)")
     p.add_argument("--tick-word", type=lambda x: int(x, 0), metavar="ADDR",
-                   help="the RTOS tick counter's address, read with each pc sample (4.33 and the mod: 0x04FC45EC); "
+                   help="the RTOS tick counter's address, read with each pc sample (4.33: 0x04FC45EC); "
                         "a tick that stands still while the machine runs means MAIN has stopped")
     p.add_argument("--probe-key", metavar="KEY", help="press this panel key once the window is over and watch the "
                    "frame (a harmless toggle such as 19.4, TIME / AUTO CUE; pressed again to put it back)")

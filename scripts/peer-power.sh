@@ -1,5 +1,5 @@
 #!/bin/sh
-# The owner's two-deck scenario: deck A loads and plays from its stick, deck B loads A's first track over LINK and
+# A two-deck power cut: deck A loads and plays from its stick, deck B loads A's first track over LINK and
 # plays it, B is switched off like a power cut, switched on again, and deck A is watched throughout.
 #
 #   scripts/peer-power.sh OUT PORT_A PORT_B [CARD]
