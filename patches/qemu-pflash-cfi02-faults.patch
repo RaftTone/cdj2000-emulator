@@ -1,0 +1,779 @@
+--- a/hw/block/pflash_cfi02.c
++++ b/hw/block/pflash_cfi02.c
+@@ -47,6 +47,7 @@
+ #include "hw/core/sysbus.h"
+ #include "migration/vmstate.h"
+ #include "system/runstate.h"
++#include "system/system.h"
+ #include "trace.h"
+ 
+ #define PFLASH_LAZY_ROMD_THRESHOLD 42
+@@ -241,6 +242,13 @@
+ {
+     return pfl->erase_time_remaining > 0;
+ }
++
++/* CDJ_FLASH_*, below. */
++static bool nf_on(void);
++static uint64_t nf_erase_ns(PFlashCFI02 *pfl);
++static bool nf_erase_begin(PFlashCFI02 *pfl, uint64_t takes);
++static bool nf_erase_end(PFlashCFI02 *pfl);
++static void nf_program_end(PFlashCFI02 *pfl);
+ 
+ static void pflash_timer(void *opaque)
+ {
+@@ -256,16 +264,27 @@
+          */
+         if ((pfl->status & 0x08) == 0) {
+             assert_dq3(pfl);
+-            uint64_t timeout = pflash_erase_time(pfl);
++            uint64_t timeout = nf_on() ? nf_erase_ns(pfl)
++                                       : pflash_erase_time(pfl);
++            if (nf_on() && !nf_erase_begin(pfl, timeout)) {
++                return;
++            }
+             timer_mod(&pfl->timer,
+                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + timeout);
+             trace_pflash_erase_timeout(pfl->name, pfl->sectors_to_erase);
+             return;
+         }
+         trace_pflash_erase_complete(pfl->name);
++        if (nf_on() && !nf_erase_end(pfl)) {
++            return;
++        }
+         bitmap_zero(pfl->sector_erase_map, pfl->total_sectors);
+         pfl->sectors_to_erase = 0;
+         reset_dq3(pfl);
++    } else if (pfl->cmd == 0xA0) {
++        /* Only a program with a time of its own (CDJ_FLASH_*) gets here. */
++        nf_program_end(pfl);
++        return;
+     }
+ 
+     /* Reset flash */
+@@ -432,7 +451,660 @@
+         }
+     }
+ }
++
++static uint64_t pflash_read(void *opaque, hwaddr offset, unsigned int width);
++static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
++                         unsigned int width);
++/*
++ * A flash chip that takes its time, fails, or loses its power: for the
++ * CDJ-2000 boards, all of it from the environment and off by default (the
++ * model above then runs untouched: a sector erase takes 0.5 ms and a program
++ * none).  One chip per machine.
++ *
++ *   CDJ_FLASH_TIMING=typ|max   erase and program times of the data sheet
++ *   CDJ_FLASH_ERASE_MS=<ms>    a sector erase, in the worn area
++ *   CDJ_FLASH_PROGRAM_US=<us>  a program command, in the worn area
++ *   CDJ_FLASH_ERASE_FAIL=hang|dq5|noop
++ *   CDJ_FLASH_PROGRAM_FAIL=hang|dq5|noop
++ *                              in the worn area: never ends / ends with DQ5
++ *                              set / ends well, but nothing is done.  With DQ5
++ *                              an erase leaves the sector at 0 (the chip has
++ *                              programmed it, and could not erase it) and a
++ *                              program leaves the word as it was
++ *   CDJ_FLASH_SLOW_FROM=<from>[:<to>]
++ *                              the worn area (chip offsets), default all of it
++ *   CDJ_FLASH_WEAK=<from>:<to>[:<per mille>[:<seed>]]
++ *                              so many of the bits there (default 1) read back
++ *                              at random, each time anew, until their sector
++ *                              has been erased to the end
++ *   CDJ_FLASH_CUT=erase:<offset>[:<percent>] | program:<offset>[:<percent>] |
++ *                 time:<seconds>
++ *                              the power goes at that share (default 50) of the
++ *                              first erase of that sector / the first program
++ *                              at that offset or later in its sector, or at
++ *                              that guest time: the machine ends there
++ *   CDJ_FLASH_SAVE=<path>      the chip as it is when the machine ends, with
++ *                              whatever a command under way had done by then
++ *   CDJ_FLASH_LOG=1            every erase, failure and refused command
++ *
++ * Times: Am29LV320D data sheet (23579, revision C+7), the class of part the
++ * geometry and the command set point at; Spansion's S29AL032D followed it.  The
++ * firmware never reads the part's ID.  Sector erase 0.7 s typical, 15 s
++ * maximum, "excludes 00h programming prior to erasure", which is a program
++ * time per word on top: 11 us typical, 360 us maximum.
++ *
++ * What a cut leaves is a guess about the cells with the data sheet's order of
++ * events: the erase first programs the whole sector to 0, word by word, then
++ * draws the bits to 1 together.  So early on the sector reads 0 up to a point
++ * and its old contents after it, later a random part of all bits is 1.  A cut
++ * program leaves a random part of its 0 bits undone.
++ */
++#define NF_ERASE_TYP_NS     (700 * (int64_t)SCALE_MS)
++#define NF_ERASE_MAX_NS     (15000 * (int64_t)SCALE_MS)
++#define NF_PROGRAM_TYP_NS   (11 * (int64_t)SCALE_US)
++#define NF_PROGRAM_MAX_NS   (360 * (int64_t)SCALE_US)
+ 
++static struct {
++    bool on;                            /* any switch: the slow path below */
++    bool log;
++    int64_t erase_typ, program_typ;     /* everywhere; 0 = QEMU's own */
++    int64_t erase_worn, program_worn;   /* in the worn area; -1 = as above */
++    char erase_fail, program_fail;      /* 0, 'h', 'd' or 'n' */
++    uint64_t worn_from, worn_to;
++    uint64_t weak_from, weak_to, weak_seed;
++    unsigned weak_permille;
++    unsigned long *weak_healed;         /* by sector */
++    MemoryRegion weak;
++    VMChangeStateEntry *weak_start;
++    char cut;                           /* 0, 'e', 'p' or 't' */
++    uint64_t cut_at;                    /* chip offset, or ns */
++    double cut_share;
++    QEMUTimer cut_timer;
++    const char *save;
++    bool saved;
++    Notifier exit;
++    PFlashCFI02 *pfl;
++    /* the command under way */
++    uint8_t *old;                       /* the chip before it, erase only */
++    int64_t started, takes;
++    hwaddr first;                       /* the sector or word it is on */
++    unsigned width;
++    uint64_t was, wants;                /* the programmed word */
++    char fails;
++    bool dq5;                           /* ended badly, waits for a reset */
++    uint64_t rng, erases, programs, refused;
++} nf = { .erase_worn = -1, .program_worn = -1, .worn_to = UINT64_MAX,
++         .rng = 88172645463325252ull };
++
++static bool nf_on(void)
++{
++    return nf.on;
++}
++
++static uint64_t nf_random(void)         /* xorshift64 */
++{
++    nf.rng ^= nf.rng << 13;
++    nf.rng ^= nf.rng >> 7;
++    nf.rng ^= nf.rng << 17;
++    return nf.rng;
++}
++
++/* True with probability <share>. */
++static bool nf_chance(double share)
++{
++    return (nf_random() >> 11) * 0x1p-53 < share;
++}
++
++static double nf_now(void)
++{
++    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
++}
++
++static bool nf_worn(hwaddr offset)
++{
++    return offset >= nf.worn_from && offset < nf.worn_to;
++}
++
++static uint64_t nf_load(PFlashCFI02 *pfl, hwaddr offset, unsigned width)
++{
++    uint8_t *p = (uint8_t *)pfl->storage + offset;
++
++    return pfl->be ? ldn_be_p(p, width) : ldn_le_p(p, width);
++}
++
++static void nf_store(PFlashCFI02 *pfl, hwaddr offset, unsigned width,
++                     uint64_t value)
++{
++    uint8_t *p = (uint8_t *)pfl->storage + offset;
++
++    if (pfl->be) {
++        stn_be_p(p, width, value);
++    } else {
++        stn_le_p(p, width, value);
++    }
++}
++
++/* What a sector looks like <share> of the way through its erase. */
++static void nf_half_erased(PFlashCFI02 *pfl, hwaddr offset, uint32_t len,
++                           double share)
++{
++    uint8_t *p = (uint8_t *)pfl->storage + offset;
++    double zeroing = (double)(len / 2 * NF_PROGRAM_TYP_NS);
++    uint32_t i;
++    int bit;
++
++    zeroing /= zeroing + NF_ERASE_TYP_NS;
++    if (share < zeroing) {
++        uint32_t done = QEMU_ALIGN_DOWN((uint32_t)(share / zeroing * len), 2);
++
++        memcpy(p + done, nf.old + offset + done, len - done);
++        memset(p, 0, done);
++        return;
++    }
++    share = (share - zeroing) / (1 - zeroing);
++    for (i = 0; i < len; i++) {
++        p[i] = 0;
++        for (bit = 0; bit < 8; bit++) {
++            p[i] |= nf_chance(share) << bit;
++        }
++    }
++}
++
++/* The power goes, or the machine ends: finish nothing, keep what there is. */
++static void nf_power_off(void)
++{
++    PFlashCFI02 *pfl = nf.pfl;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    double share = nf.takes > 0 ? (double)(now - nf.started) / nf.takes : 0;
++    FILE *file;
++
++    if (nf.saved) {
++        return;
++    }
++    nf.saved = true;
++    share = MIN(MAX(share, 0), 1);
++    if (nf.old && pfl->sectors_to_erase && !nf.dq5) {
++        int n = pfl->sectors_to_erase, k = 0;
++        hwaddr offset = 0;
++
++        /* The sectors of one command go one after the other. */
++        while (offset < pfl->chip_len) {
++            SectorInfo info = pflash_sector_info(pfl, offset);
++
++            if (test_bit(info.num, pfl->sector_erase_map)) {
++                double part = MIN(MAX(share * n - k++, 0), 1);
++
++                if (part < 1) {
++                    nf_half_erased(pfl, offset, info.len, part);
++                    fprintf(stderr, "cdj-flash: t=%.6f power off %.0f %% into "
++                            "the erase of 0x%06" PRIx64 "..0x%06" PRIx64
++                            ": as the chip would read next time, add "
++                            "CDJ_FLASH_WEAK=0x%" PRIx64 ":0x%" PRIx64 "\n",
++                            now / 1e9, part * 100, (uint64_t)offset,
++                            (uint64_t)offset + info.len - 1, (uint64_t)offset,
++                            (uint64_t)offset + info.len);
++                }
++            }
++            offset += info.len;
++        }
++    } else if (pfl->cmd == 0xA0 && pfl->wcycle == 4 && !nf.dq5) {
++        uint64_t left = nf.was & ~nf.wants, value = nf.was;
++        unsigned bit;
++
++        for (bit = 0; bit < nf.width * 8; bit++) {
++            if ((left >> bit & 1) && !nf.fails && nf_chance(share)) {
++                value &= ~(1ull << bit);
++            }
++        }
++        nf_store(pfl, nf.first, nf.width, value);
++        fprintf(stderr, "cdj-flash: t=%.6f power off %.0f %% into the program "
++                "of 0x%06" PRIx64 ": 0x%04" PRIx64 " -> 0x%04" PRIx64
++                ", wanted 0x%04" PRIx64 "\n", now / 1e9, share * 100,
++                (uint64_t)nf.first, nf.was, value, nf.was & nf.wants);
++    }
++    if (nf.log) {
++        fprintf(stderr, "cdj-flash: t=%.6f %" PRIu64 " erases, %" PRIu64
++                " programs, %" PRIu64 " writes to a busy chip\n", now / 1e9,
++                nf.erases, nf.programs, nf.refused);
++    }
++    if (!nf.save) {
++        return;
++    }
++    file = fopen(nf.save, "wb");
++    if (!file || fwrite(pfl->storage, 1, pfl->chip_len, file) != pfl->chip_len
++        || fclose(file)) {
++        error_report("CDJ_FLASH_SAVE=%s: %s", nf.save, strerror(errno));
++    }
++}
++
++static void nf_exit(Notifier *notifier, void *data)
++{
++    nf_power_off();
++}
++
++static void nf_cut(void *opaque)
++{
++    fprintf(stderr, "cdj-flash: t=%.6f POWER CUT\n", nf_now());
++    nf_power_off();
++    exit(0);                            /* not one more guest instruction */
++}
++
++static uint64_t nf_erase_ns(PFlashCFI02 *pfl)
++{
++    uint64_t ns = 0;
++    hwaddr offset = 0;
++
++    while (offset < pfl->chip_len) {
++        SectorInfo info = pflash_sector_info(pfl, offset);
++
++        if (test_bit(info.num, pfl->sector_erase_map)) {
++            if (nf_worn(offset) && nf.erase_worn >= 0) {
++                ns += nf.erase_worn;
++            } else if (nf.erase_typ) {
++                ns += nf.erase_typ + info.len / 2 * nf.program_typ;
++            } else {
++                ns += (1ULL << pfl->cfi_table[0x21]) * SCALE_US;
++            }
++        }
++        offset += info.len;
++    }
++    return ns;
++}
++
++/* One more sector joins the erase command; its old contents are still there. */
++static void nf_erase_sector(PFlashCFI02 *pfl, hwaddr offset, uint32_t len)
++{
++    if (!nf.old) {
++        nf.old = g_malloc(pfl->chip_len);
++    }
++    if (!pfl->sectors_to_erase) {
++        nf.fails = 0;
++        nf.takes = 0;                   /* the 50 us window: nothing done yet */
++        nf.first = offset;
++    }
++    memcpy(nf.old + offset, (uint8_t *)pfl->storage + offset, len);
++    if (nf_worn(offset) && nf.erase_fail) {
++        nf.fails = nf.erase_fail;
++    }
++    nf.erases++;
++    if (nf.log) {
++        fprintf(stderr, "cdj-flash: t=%.6f erase 0x%06" PRIx64 " (%u KiB)%s\n",
++                nf_now(), (uint64_t)offset, len / 1024,
++                nf_worn(offset) && (nf.erase_fail || nf.erase_worn >= 0)
++                ? " [worn]" : "");
++    }
++}
++
++static void nf_erase_undo(PFlashCFI02 *pfl);
++
++/* The erase got no further than programming its sectors to 0. */
++static void nf_erase_zero(PFlashCFI02 *pfl)
++{
++    memset(nf.old, 0, pfl->chip_len);
++    nf_erase_undo(pfl);
++}
++
++/* The erase ended without doing its work, or was called off. */
++static void nf_erase_undo(PFlashCFI02 *pfl)
++{
++    hwaddr offset = 0;
++
++    while (offset < pfl->chip_len) {
++        SectorInfo info = pflash_sector_info(pfl, offset);
++
++        if (test_bit(info.num, pfl->sector_erase_map)) {
++            memcpy((uint8_t *)pfl->storage + offset, nf.old + offset, info.len);
++            pflash_update(pfl, offset, info.len);
++        }
++        offset += info.len;
++    }
++}
++
++static void nf_erase_forget(PFlashCFI02 *pfl)
++{
++    bitmap_zero(pfl->sector_erase_map, pfl->total_sectors);
++    pfl->sectors_to_erase = 0;
++    pfl->status &= ~0x08;
++}
++
++/* The 50 us window is over.  False: the erase never ends. */
++static bool nf_erase_begin(PFlashCFI02 *pfl, uint64_t takes)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    nf.started = now;
++    nf.takes = takes;
++    if (nf.cut == 'e' && nf.cut_at < pfl->chip_len
++        && test_bit(pflash_sector_info(pfl, nf.cut_at).num,
++                    pfl->sector_erase_map)) {
++        timer_mod(&nf.cut_timer, now + (int64_t)(takes * nf.cut_share));
++    }
++    if (nf.fails == 'h' && nf.log) {
++        fprintf(stderr, "cdj-flash: t=%.6f the erase of 0x%06" PRIx64
++                " never ends\n", now / 1e9, (uint64_t)nf.first);
++    }
++    return nf.fails != 'h';
++}
++
++/* The time of the erase is over.  False: it ended with DQ5 set. */
++static bool nf_erase_end(PFlashCFI02 *pfl)
++{
++    unsigned i;
++
++    if (nf.fails == 'd') {
++        nf_erase_zero(pfl);
++    } else if (nf.fails) {
++        nf_erase_undo(pfl);
++    } else if (nf.weak_healed) {
++        for (i = 0; i < pfl->total_sectors; i++) {
++            if (test_bit(i, pfl->sector_erase_map)) {
++                set_bit(i, nf.weak_healed);
++            }
++        }
++    }
++    if (nf.log) {
++        fprintf(stderr, "cdj-flash: t=%.6f erase of 0x%06" PRIx64 " done%s\n",
++                nf_now(), (uint64_t)nf.first,
++                nf.fails == 'd' ? ", DQ5: failed"
++                : nf.fails ? ", the sector is as it was" : "");
++    }
++    if (nf.fails == 'd') {
++        pfl->status |= 0x20;
++        nf.dq5 = true;
++        return false;
++    }
++    return true;
++}
++
++/*
++ * A program command with a time of its own.  False: do it QEMU's way, at once.
++ */
++static bool nf_program(PFlashCFI02 *pfl, hwaddr offset, uint64_t value,
++                       unsigned width)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    bool worn = nf_worn(offset);
++    int64_t takes = worn && nf.program_worn >= 0 ? nf.program_worn
++                                                 : nf.program_typ;
++    uint64_t mask = width >= 8 ? ~0ull : (1ull << (width * 8)) - 1;
++    bool cut = nf.cut == 'p' && nf.cut_at < pfl->chip_len
++               && offset >= nf.cut_at
++               && pflash_sector_info(pfl, offset).num
++                  == pflash_sector_info(pfl, nf.cut_at).num;
++
++    nf.programs++;
++    nf.fails = worn ? nf.program_fail : 0;
++    if (cut && !takes) {
++        takes = NF_PROGRAM_TYP_NS;
++    }
++    if (!takes && !nf.fails) {
++        return false;
++    }
++    nf.first = offset;
++    nf.width = width;
++    nf.was = nf_load(pfl, offset, width);
++    nf.wants = value & mask;
++    /* A 0 bit does not go back to 1: the chip tries until its time is up. */
++    if (!nf.fails && (nf.wants & ~nf.was)) {
++        nf.fails = 'd';
++        nf_store(pfl, offset, width, nf.was & nf.wants);
++        takes = MAX(takes, NF_PROGRAM_MAX_NS);
++    }
++    nf.started = now;
++    nf.takes = takes;
++    pfl->status = (pfl->status & 0x5f) | (~value & 0x80);
++    pfl->wcycle = 4;                    /* writes are ignored from here on */
++    if (nf.fails != 'h') {
++        timer_mod(&pfl->timer, now + takes);
++    }
++    if (cut) {
++        timer_mod(&nf.cut_timer, now + (int64_t)(takes * nf.cut_share));
++        nf.cut = 0;
++    }
++    if (nf.fails && nf.log) {
++        fprintf(stderr, "cdj-flash: t=%.6f program 0x%06" PRIx64 ": 0x%04"
++                PRIx64 " over 0x%04" PRIx64 " %s\n", now / 1e9,
++                (uint64_t)offset, nf.wants, nf.was,
++                nf.fails == 'h' ? "never ends"
++                : nf.fails == 'd' ? "will end with DQ5" : "does nothing");
++    }
++    return true;
++}
++
++static void nf_program_end(PFlashCFI02 *pfl)
++{
++    if (nf.fails == 'd') {
++        pfl->status |= 0x20;
++        nf.dq5 = true;
++        return;
++    }
++    if (!nf.fails) {
++        nf_store(pfl, nf.first, nf.width, nf.was & nf.wants);
++        pflash_update(pfl, nf.first, nf.width);
++    }
++    /* Not straight back to ROM mode: an update is a million of these. */
++    pfl->read_counter = 0;
++    pfl->wcycle = pfl->bypass ? 2 : 0;
++    pfl->cmd = 0;
++}
++
++/* A write while DQ5 is up: only the reset command counts.  True: ignored. */
++static bool nf_dq5_write(PFlashCFI02 *pfl, uint8_t cmd)
++{
++    if (!nf.dq5) {
++        return false;
++    }
++    if (cmd != 0xF0) {
++        nf.refused++;
++        return true;
++    }
++    nf.dq5 = false;
++    nf_erase_forget(pfl);
++    pfl->status &= ~0x20;
++    pfl->bypass = 0;
++    pfl->cmd = 0;                       /* the caller's reset does the rest */
++    return false;
++}
++
++/* The bits of a byte that hold their charge badly: always the same ones. */
++static uint8_t nf_weak_bits(hwaddr offset)
++{
++    uint8_t mask = 0;
++    int bit;
++
++    for (bit = 0; bit < 8; bit++) {
++        uint64_t x = (offset * 8 + bit + 1) * 0x9e3779b97f4a7c15ull
++                     ^ nf.weak_seed * 0xbf58476d1ce4e5b9ull;
++
++        x ^= x >> 31;
++        x *= 0x94d049bb133111ebull;
++        x ^= x >> 29;
++        mask |= (x % 1000 < nf.weak_permille) << bit;
++    }
++    return mask;
++}
++
++static uint64_t nf_weak_read(void *opaque, hwaddr at, unsigned width)
++{
++    PFlashCFI02 *pfl = opaque;
++    hwaddr offset = nf.weak_from + at;
++    uint64_t value;
++    unsigned i;
++
++    /* Any answer but the array's own data has no weak bits. */
++    if (!pfl->rom_mode && pfl->cmd) {
++        return pflash_read(pfl, offset, width);
++    }
++    value = pfl->rom_mode ? nf_load(pfl, offset, width)
++                          : pflash_read(pfl, offset, width);
++    for (i = 0; i < width; i++) {
++        hwaddr byte = offset + (pfl->be ? width - 1 - i : i);
++        uint8_t weak;
++
++        if (test_bit(pflash_sector_info(pfl, byte).num, nf.weak_healed)) {
++            continue;
++        }
++        weak = nf_weak_bits(byte) & nf_random() >> 24;
++        value ^= (uint64_t)weak << (8 * i);
++    }
++    return value;
++}
++
++static void nf_weak_write(void *opaque, hwaddr at, uint64_t value,
++                          unsigned width)
++{
++    pflash_write(opaque, nf.weak_from + at, value, width);
++}
++
++static const MemoryRegionOps nf_weak_ops = {
++    .read = nf_weak_read,
++    .write = nf_weak_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++};
++
++/* Only now: the ROM loader has to find the chip's memory under it at reset. */
++static void nf_weak_begin(void *opaque, bool running, RunState state)
++{
++    if (running) {
++        memory_region_set_enabled(&nf.weak, true);
++    }
++}
++
++static void nf_bad(const char *name, const char *want)
++{
++    error_report("%s=%s: want %s", name, getenv(name), want);
++    exit(1);
++}
++
++/* An unset or empty variable is NULL. */
++static const char *nf_env(const char *name)
++{
++    const char *v = getenv(name);
++
++    return v && *v ? v : NULL;
++}
++
++static int64_t nf_env_ns(const char *name, int64_t unit)
++{
++    const char *v = nf_env(name);
++    char *end;
++    double n;
++
++    if (!v) {
++        return -1;
++    }
++    n = strtod(v, &end);
++    if (*end || !(n >= 0 && n <= 1e9)) {
++        nf_bad(name, "a number, 0 or more");
++    }
++    return (int64_t)(n * unit);
++}
++
++static char nf_env_fail(const char *name)
++{
++    const char *v = nf_env(name);
++
++    if (v && strcmp(v, "hang") && strcmp(v, "dq5") && strcmp(v, "noop")) {
++        nf_bad(name, "hang, dq5 or noop");
++    }
++    return v ? v[0] : 0;
++}
++
++static void nf_init(PFlashCFI02 *pfl)
++{
++    const char *timing = nf_env("CDJ_FLASH_TIMING");
++    const char *area = nf_env("CDJ_FLASH_SLOW_FROM");
++    const char *weak = nf_env("CDJ_FLASH_WEAK");
++    const char *cut = nf_env("CDJ_FLASH_CUT");
++    char tail;
++    int n;
++
++    if (timing && strcmp(timing, "typ") && strcmp(timing, "max")) {
++        nf_bad("CDJ_FLASH_TIMING", "typ or max");
++    }
++    if (timing) {
++        nf.erase_typ = *timing == 't' ? NF_ERASE_TYP_NS : NF_ERASE_MAX_NS;
++        nf.program_typ = *timing == 't' ? NF_PROGRAM_TYP_NS : NF_PROGRAM_MAX_NS;
++    }
++    nf.erase_worn = nf_env_ns("CDJ_FLASH_ERASE_MS", SCALE_MS);
++    nf.program_worn = nf_env_ns("CDJ_FLASH_PROGRAM_US", SCALE_US);
++    nf.erase_fail = nf_env_fail("CDJ_FLASH_ERASE_FAIL");
++    nf.program_fail = nf_env_fail("CDJ_FLASH_PROGRAM_FAIL");
++    if (area) {
++        n = sscanf(area, "%" SCNi64 ":%" SCNi64 "%c", (int64_t *)&nf.worn_from,
++                   (int64_t *)&nf.worn_to, &tail);
++        if (n < 1 || n > 2 || (n == 1 && strchr(area, ':'))
++            || nf.worn_from >= nf.worn_to) {
++            nf_bad("CDJ_FLASH_SLOW_FROM", "<from>[:<to>]");
++        }
++    }
++    nf.log = nf_env("CDJ_FLASH_LOG") != NULL;
++    nf.save = nf_env("CDJ_FLASH_SAVE");
++    nf.on = timing || nf.erase_worn >= 0 || nf.program_worn >= 0
++            || nf.erase_fail || nf.program_fail || weak || cut || nf.save
++            || nf.log;
++    if (!nf.on) {
++        return;
++    }
++    if (nf.pfl) {
++        error_report("the CDJ_FLASH_* switches are for one flash chip");
++        exit(1);
++    }
++    nf.pfl = pfl;
++    timer_init_ns(&nf.cut_timer, QEMU_CLOCK_VIRTUAL, nf_cut, NULL);
++    if (cut) {
++        g_auto(GStrv) part = g_strsplit(cut, ":", 3);
++        const char *what = part[0], *at = part[1];
++        char *end = NULL;
++        double share = part[1] && part[2] ? g_ascii_strtod(part[2], &end) : 50;
++
++        if (!at || !*at || (end && *end) || !(share >= 0 && share <= 100)
++            || (strcmp(what, "erase") && strcmp(what, "program")
++                && strcmp(what, "time"))) {
++            nf_bad("CDJ_FLASH_CUT", "erase:<offset>[:<percent>], "
++                   "program:<offset>[:<percent>] or time:<seconds>");
++        }
++        nf.cut = what[0];
++        nf.cut_share = share / 100;
++        nf.cut_at = nf.cut == 't' ? (uint64_t)(strtod(at, &end) * 1e9)
++                                  : strtoull(at, &end, 0);
++        if (*end || (nf.cut != 't' && nf.cut_at >= pfl->chip_len)) {
++            nf_bad("CDJ_FLASH_CUT", "an offset inside the chip, or seconds");
++        }
++        if (nf.cut == 't') {
++            timer_mod(&nf.cut_timer, nf.cut_at);
++        }
++        if (!nf.save) {
++            warn_report("CDJ_FLASH_CUT without CDJ_FLASH_SAVE: the chip the "
++                        "cut leaves is lost");
++        }
++    }
++    if (weak) {
++        nf.weak_permille = 1;
++        nf.weak_seed = 1;
++        n = sscanf(weak, "%" SCNi64 ":%" SCNi64 ":%u:%" SCNi64 "%c",
++                   (int64_t *)&nf.weak_from, (int64_t *)&nf.weak_to,
++                   &nf.weak_permille, (int64_t *)&nf.weak_seed, &tail);
++        if (n < 2 || n > 4 || nf.weak_from >= nf.weak_to
++            || nf.weak_to > pfl->chip_len || (nf.weak_from | nf.weak_to) & 3
++            || nf.weak_permille > 1000) {
++            nf_bad("CDJ_FLASH_WEAK", "<from>:<to>[:<per mille>[:<seed>]]");
++        }
++        nf.rng ^= nf.weak_seed * 0x9e3779b97f4a7c15ull;
++        nf.rng += !nf.rng;              /* xorshift never leaves 0 */
++        nf.weak_healed = bitmap_new(pfl->total_sectors);
++        memory_region_init_io(&nf.weak, OBJECT(pfl), &nf_weak_ops, pfl,
++                              "pflash-weak", nf.weak_to - nf.weak_from);
++        memory_region_set_enabled(&nf.weak, false);
++        memory_region_add_subregion(&pfl->orig_mem, nf.weak_from, &nf.weak);
++        nf.weak_start = qemu_add_vm_change_state_handler(nf_weak_begin, NULL);
++    }
++    nf.exit.notify = nf_exit;
++    qemu_add_exit_notifier(&nf.exit);
++}
++
+ static void pflash_sector_erase(PFlashCFI02 *pfl, hwaddr offset)
+ {
+     SectorInfo sector_info = pflash_sector_info(pfl, offset);
+@@ -440,6 +1112,9 @@
+     offset &= ~(sector_len - 1);
+     trace_pflash_sector_erase_start(pfl->name, pfl->width * 2, offset,
+                                     pfl->width * 2, offset + sector_len - 1);
++    if (nf_on()) {
++        nf_erase_sector(pfl, offset, sector_len);
++    }
+     if (!pfl->ro) {
+         uint8_t *p = pfl->storage;
+         memset(p + offset, 0xff, sector_len);
+@@ -462,6 +1137,9 @@
+ 
+     trace_pflash_io_write(pfl->name, offset, width, value, pfl->wcycle);
+     cmd = value;
++    if (nf_on() && nf_dq5_write(pfl, cmd)) {
++        return;
++    }
+     if (pfl->cmd != 0xA0) {
+         /* Reset does nothing during chip erase and sector erase. */
+         if (cmd == 0xF0 && pfl->cmd != 0x10 && pfl->cmd != 0x30) {
+@@ -571,6 +1249,9 @@
+                 goto reset_flash;
+             }
+             trace_pflash_data_write(pfl->name, offset, width, value);
++            if (nf_on() && !pfl->ro && nf_program(pfl, offset, value, width)) {
++                return;
++            }
+             if (!pfl->ro) {
+                 p = (uint8_t *)pfl->storage + offset;
+                 if (pfl->be) {
+@@ -615,7 +1296,8 @@
+         switch (pfl->cmd) {
+         case 0xA0: /* Program */
+             /* Ignore writes while flash data write is occurring */
+-            /* As we suppose write is immediate, this should never happen */
++            /* Only CDJ_FLASH_* makes a write take time */
++            nf.refused++;
+             return;
+         case 0x80: /* Erase */
+             goto check_unlock1;
+@@ -694,8 +1376,16 @@
+                 if (cmd == 0x30) {
+                     pflash_sector_erase(pfl, offset);
+                 } else {
++                    if (nf_on()) {
++                        /* The erase is called off before it began. */
++                        timer_del(&pfl->timer);
++                        nf_erase_undo(pfl);
++                        nf_erase_forget(pfl);
++                    }
+                     goto reset_flash;
+                 }
++            } else {
++                nf.refused++;
+             }
+             /* Ignore writes during the actual erase. */
+             return;
+@@ -952,6 +1642,7 @@
+     pfl->status = 0;
+ 
+     pflash_cfi02_fill_cfi_table(pfl, nb_regions);
++    nf_init(pfl);
+ }
+ 
+ static void pflash_cfi02_reset(DeviceState *dev)

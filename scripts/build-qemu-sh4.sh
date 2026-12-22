@@ -70,6 +70,7 @@ set -- \
     "$REPO/patches/qemu-icount-mips-round.patch" \
     "$REPO/patches/qemu-sh4-delay-slot-irq.patch"
     "$REPO/patches/qemu-sh4-mem-timing.patch"
+    "$REPO/patches/qemu-pflash-cfi02-faults.patch"
 applied=0
 index=0
 for patch in "$@"; do
