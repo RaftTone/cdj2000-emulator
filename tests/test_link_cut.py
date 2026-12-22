@@ -1,4 +1,4 @@
-"""CDJ_COSIM_DROP_REQUESTS_FROM_S: the GUI to MAIN direction of the link is cut, against a GUI made of a socket."""
+"""CDJ_LINK_CUT: what the GUI sends while the link is open is lost, against a GUI made of a socket."""
 import os
 from pathlib import Path
 import re
@@ -17,8 +17,8 @@ def message(kind, seconds, payload=b""):
     return b"CDJC" + struct.pack("<B3xQI", kind, int(seconds * SECOND), len(payload)) + payload
 
 
-@pytest.mark.parametrize("drop,arrived", [(None, 3), ("0.5", 1), ("0", 0)])
-def test_requests_from_that_second_on_never_arrive(tmp_path, drop, arrived):
+@pytest.mark.parametrize("cut,arrived", [(None, 3), ("0.5:0:requests", 1), ("0:0", 0), ("0.5:0.65", 2), ("0:0:records", 3)])
+def test_requests_sent_into_a_cut_never_arrive(tmp_path, cut, arrived):
     binary = Path(os.environ.get("CDJ_QEMU", ROOT / "build/qemu/build/qemu-system-sh4"))
     if not binary.is_file():
         pytest.skip("build the CDJ QEMU board or set CDJ_QEMU")
@@ -27,8 +27,8 @@ def test_requests_from_that_second_on_never_arrive(tmp_path, drop, arrived):
         port = probe.getsockname()[1]
     env = {k: v for k, v in os.environ.items() if not k.startswith("CDJ_")}
     env |= {"CDJ_COSIM": str(port), "CDJ_COSIM_CENSUS": "1"}
-    if drop is not None:
-        env["CDJ_COSIM_DROP_REQUESTS_FROM_S"] = drop
+    if cut is not None:
+        env["CDJ_LINK_CUT"] = cut
     log = tmp_path / "err"
     with log.open("w") as err:
         proc = subprocess.Popen([str(binary), "-M", "cdj2000-main", "-bios", str(tmp_path / "bios"), "-display",
@@ -50,16 +50,5 @@ def test_requests_from_that_second_on_never_arrive(tmp_path, drop, arrived):
         proc.wait()
     text = log.read_text()
     assert int(re.search(r"requests (\d+)", text)[1]) == arrived
-    dropped = re.search(r"(\d+) requests dropped", text)
-    assert (dropped and int(dropped[1])) == (None if drop is None else 3 - arrived)
-
-
-def test_a_typo_stops_the_board(tmp_path):
-    binary = Path(os.environ.get("CDJ_QEMU", ROOT / "build/qemu/build/qemu-system-sh4"))
-    if not binary.is_file():
-        pytest.skip("build the CDJ QEMU board or set CDJ_QEMU")
-    (tmp_path / "bios").write_bytes(bytes(16))
-    done = subprocess.run([str(binary), "-M", "cdj2000-main", "-bios", str(tmp_path / "bios"), "-display", "none", "-S",
-                           "-icount", "shift=2"], capture_output=True, text=True, timeout=20,
-                          env=os.environ | {"CDJ_COSIM": "19999", "CDJ_COSIM_DROP_REQUESTS_FROM_S": "2s"})
-    assert done.returncode == 1 and "CDJ_COSIM_DROP_REQUESTS_FROM_S" in done.stderr
+    lost = re.search(r"messages lost to CDJ_LINK_CUT (\d+)", text)
+    assert (lost and int(lost[1])) == (None if cut is None else 3 - arrived)

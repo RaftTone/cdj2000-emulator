@@ -1419,8 +1419,9 @@ The board itself takes a long list of its own, all read with `getenv` in
 rate in guest time and a log of the reads; "Media read speed" below),
 `CDJ_STRESS`, `CDJ_STRESS_SEED` and the knobs it presets (media latency and
 stalls, MAIN stalls, DSP lag; "Stress mode" below), the power-on faults
-(`CDJ_FLASH_*`, `CDJ_DSP_HPI_*`, `CDJ_DSP_HINT_BUSY_S`, `CDJ_USB_STOP_HELD_S`,
-`CDJ_COSIM_DROP_REQUESTS_FROM_S`; "Hardware that fails at power-on" below),
+(`CDJ_FLASH_*`, `CDJ_DSP_HPI_*`, `CDJ_DSP_HINT_BUSY_S`, `CDJ_USB_STOP_HELD_S`;
+"Hardware that fails at power-on" below), `CDJ_GUI_RESET` and `CDJ_LINK_CUT`
+("The GUI board's reset line and an open link" below),
 `CDJ_DSP_ABSENT`, `CDJ_USB_ABSENT`, `CDJ_ATAPI_ABSENT`, `CDJ_BUS_TRACE`,
 `CDJ_USBH_TRACE` (the USB host module: registers, packets, DMA),
 `CDJ_PANEL_SCIF_TRACE`, `CDJ_DMAC_TRACE`, `CDJ_WATCH` (writes to a word, with
@@ -1811,7 +1812,7 @@ default; they are for the CDJ-2000 pair (the NXS board's line is not known).
 | variable | does |
 |---|---|
 | `CDJ_GUI_RESET=1` | the line reaches the GUI simulator: while it is low the board stands still, and when MAIN lets go it boots again, in the same guest time. QEMU prints `cdj2000: GUI reset line low at t=...`, the simulator `the board starts anew at guest t=...` |
-| `CDJ_LINK_CUT=FROM:TO[:requests\|:records]` | what the boards send each other between guest seconds FROM and TO is lost: both ways, only GUI to MAIN (`requests`) or only MAIN to GUI (`records`). TO 0 is for good. The reset line is not cut |
+| `CDJ_LINK_CUT=FROM:TO[:requests\|:records]` | what the boards send each other between guest seconds FROM and TO is lost: both ways, only GUI to MAIN (`requests`) or only MAIN to GUI (`records`). TO 0 is for good. The reset line is not cut: for the whole flat cable open, leave `CDJ_GUI_RESET` off |
 
 Who does what (stock 4.33 MAIN, 4.20 GUI):
 
@@ -1821,8 +1822,10 @@ Who does what (stock 4.33 MAIN, 4.20 GUI):
 * the GUI shows E-8709 by its own clock: 10 000 ticks without a first record, 5000 without a further one.
 
 A cycle of resets shows on the glass: black, the logo or the play screen, "Wait", `E-7023: GUI CPU ERROR`, depending on
-what gets through before the next one. A steady E-8709 means that MAIN does not run its link task at all; with "Wait" on
-it, that MAIN never spoke.
+what gets through before the next one. A steady E-8709 means that no reset reaches the GUI: MAIN does not run its link
+task at all, or the reset line is open together with the records.
+
+Both switches work with `CDJ_COSIM_FAST=1`; the restarted simulator goes on in the same shared memory.
 
 `CDJ_MAIN_POKE` stops MAIN where a test needs it: before its RTOS a branch to itself (0x0009affe) over a function's first
 word is enough. Later that only stops one task and the link goes on; the CPU stands still with every interrupt masked
@@ -1837,6 +1840,7 @@ Limits: the restarted GUI boots the image the run was started with, also if its 
 (the flash's contents themselves are kept); the other MAIN peripherals keep their registers over a reset of MAIN;
 the frame archive counts from f000001 again after a restart, sort it by the time in the name; `cdj-gui-run` does not
 model the line and says so.
+
 ### Hardware that fails at power-on
 
 The board model is a player in good order: no key is stuck, the DSP answers at
@@ -1863,7 +1867,6 @@ CDJ_FLASH_WEAK=<the range the cut printed> python -m tools.cdj_main.boot_vm --co
 | `CDJ_DSP_HPI_STALL=FIRST:COUNT:RELEASE` | DMA number FIRST into the host port, counted from power-on, and the COUNT - 1 after it (< 0: all) stop on a bus cycle whose ready never comes. The SDRAM shares that bus, so the CPU hangs at its next access to either; it then stands at `0xbb000000` with interrupts blocked while guest time and the GUI run on. FIRST 0: the DSP is dead from power-on. RELEASE 1: the DSP's RESET pin, low with the channel stopped, ends the cycle and the DSP boots again; 2: it ends the cycle, the DSP stays dead; 0: it does nothing. Wins over `CDJ_DSP_HPI_HANG` |
 | `CDJ_DSP_RDY_ALWAYS=1` | a wait register of area 3 (CS3WCR) with IW = 0 changes nothing. Without it, IW = 0 takes the ready pin out, as the manual says: an access to a dead host port then ends by itself, reads give junk and writes are lost |
 | `CDJ_DSP_BOOT_LOG=1` | logs the DSP's boot pins and RESET |
-| `CDJ_COSIM_DROP_REQUESTS_FROM_S=S` | from guest second S on, nothing the GUI sends reaches MAIN (`--cosim`): one direction of the cable is open. The census line counts what was dropped |
 
 **MAIN's flash** (`patches/qemu-pflash-cfi02-faults.patch`). Any of these
 switches puts the chip on its slow path: while it is busy, reads give the status

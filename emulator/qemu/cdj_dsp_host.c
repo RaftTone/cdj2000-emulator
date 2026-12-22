@@ -547,10 +547,9 @@ void cdj_dsp_host_init(CdjDspHost *h, const char *name, const char *env_prefix,
     const char *mhz = getenv(mhz_var);
     g_autofree char *slack_var = g_strdup_printf("CDJ_%s_SLACK_US", env_prefix);
     g_autofree char *lag_var = g_strdup_printf("CDJ_%s_LAG_US", env_prefix);
-    const char *slack, *lag = getenv(lag_var);
-    uint64_t lag_us = 0;
     g_autofree char *sync_var = g_strdup_printf("CDJ_%s_SYNC", env_prefix);
     const char *slack, *lag = getenv(lag_var), *sync = getenv(sync_var);
+    uint64_t lag_us = 0;
 
     h->name = name;
     h->enabled = !(on && !strcmp(on, "0"));

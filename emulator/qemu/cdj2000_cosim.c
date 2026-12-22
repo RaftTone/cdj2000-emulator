@@ -98,12 +98,11 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
 #include <poll.h>
 #include <sys/socket.h>
 
+#include "cdj_cosim_shm.h"
+
 enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4,
        COSIM_RESET = 5 };
 enum { CUT_REQUESTS = 1, CUT_RECORDS = 2 };
-#include "cdj_cosim_shm.h"
-
-enum { COSIM_TIME = 1, COSIM_RECORD = 2, COSIM_REQUEST = 3, COSIM_HELLO = 4 };
 #define COSIM_HEADER        20
 #define COSIM_PAYLOAD_MAX   8192
 #define COSIM_WAIT_NOTE_S   10          /* say so when the GUI is this slow */
@@ -135,16 +134,13 @@ static struct {
     /* the census, CDJ_COSIM_CENSUS=<guest seconds> (10) */
     uint64_t steps, waits, records, requests;
     int64_t wait_wall_ns, census_every, census_next;
-    unsigned cut_ways;                  /* CDJ_LINK_CUT */
-    int64_t cut_from, cut_to;
-    uint64_t cut_lost;
     CdjCosimShm *shm;                   /* NULL: everything on the socket */
     const char *shm_path;
     int64_t spin;                       /* ns to look before sleeping */
+    unsigned cut_ways;                  /* CDJ_LINK_CUT */
+    int64_t cut_from, cut_to;
+    uint64_t cut_lost;
 } cs = { .listen_fd = -1, .fd = -1 };
-    int64_t drop_from;                  /* ns; -1 = every request arrives */
-    uint64_t dropped;
-} cs = { .listen_fd = -1, .fd = -1, .drop_from = -1 };
 
 bool cdj_cosim_active(void)
 {
@@ -288,10 +284,6 @@ static void cosim_parse(void)
             break;
         }
         if (type == COSIM_REQUEST && len && !cosim_cut(CUT_REQUESTS, t)) {
-        if (type == COSIM_REQUEST && len && cs.drop_from >= 0
-            && t >= cs.drop_from) {
-            cs.dropped++;
-        } else if (type == COSIM_REQUEST && len) {
             CosimDue *due = g_malloc(sizeof(*due) + len);
 
             due->due = t + cs.quantum;
@@ -390,10 +382,6 @@ static void cosim_census(int64_t now)
             " (%.1f s of wall clock) records %" PRIu64 " requests %" PRIu64
             " gui at t=%.6f\n", now / 1e9, cs.steps, cs.waits,
             cs.wait_wall_ns / 1e9, cs.records, cs.requests, cs.peer / 1e9);
-    if (cs.drop_from >= 0) {
-        fprintf(stderr, "cdj2000-cosim: t=%.3f %" PRIu64 " requests dropped\n",
-                now / 1e9, cs.dropped);
-    }
 }
 
 /* The GUI's HELLO, before anything is sent: a payload says it has mapped the
@@ -635,7 +623,6 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     const char *census = getenv("CDJ_COSIM_CENSUS");
     const char *shm = getenv("CDJ_COSIM_SHM");
     const char *spin = getenv("CDJ_COSIM_SPIN_US");
-    const char *drop = getenv("CDJ_COSIM_DROP_REQUESTS_FROM_S");
     struct sockaddr_in address = { .sin_family = AF_INET };
     int one = 1;
 
@@ -650,17 +637,6 @@ bool cdj_cosim_init(CdjCosimRequestFn sink, CdjCosimPollFn poll, void *opaque)
     }
     cs.census_every = (int64_t)((census && *census ? strtod(census, NULL)
                                  : 10.0) * NANOSECONDS_PER_SECOND);
-    /* The GUI -> MAIN half of the cable is open from this guest second on. */
-    if (drop && *drop) {
-        char *end;
-
-        cs.drop_from = (int64_t)(strtod(drop, &end) * NANOSECONDS_PER_SECOND);
-        if (end == drop || *end || cs.drop_from < 0) {
-            fprintf(stderr, "cdj2000-cosim: CDJ_COSIM_DROP_REQUESTS_FROM_S=%s: "
-                    "not a time in seconds\n", drop);
-            exit(1);
-        }
-    }
     cs.sink = sink;
     cs.poll = poll;
     cs.sink_opaque = opaque;

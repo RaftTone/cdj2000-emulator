@@ -7,6 +7,7 @@ line's edges, the Blackfin simulator holds the board and starts it anew in the s
 from __future__ import annotations
 
 import os
+import mmap
 from pathlib import Path
 import shutil
 import socket
@@ -191,8 +192,37 @@ def tool(name: str) -> str | None:
     return shutil.which(name) or (str(local) if local.is_file() else None)
 
 
+class SharedMemory:
+    """MAIN's half of emulator/qemu/cdj_cosim_shm.h, which gives the offsets."""
+
+    RING, SIDE = 1 << 20, 1049088
+
+    def __init__(self, path: Path):
+        path.write_bytes(bytes(128 + 2 * self.SIDE))
+        with path.open("r+b") as file:
+            self.memory = mmap.mmap(file.fileno(), 0)
+        for side in (0, 1):
+            self.put(side, 128, 2**63 - 1)              # wake_at: awake
+        self.memory[:8] = struct.pack("<Q", 0x3153434A44434D)
+
+    def put(self, side: int, offset: int, value: int) -> None:
+        at = 128 + side * self.SIDE + offset
+        self.memory[at:at + 8] = struct.pack("<Q", value)
+
+    def send(self, data: bytes, promise: int) -> None:
+        head = struct.unpack_from("<Q", self.memory, 128 + 256)[0]
+        self.memory[128 + 392 + head:128 + 392 + head + len(data)] = data
+        self.put(0, 256, head + len(data))
+        self.put(0, 8, promise)
+        self.put(0, 0, promise)
+
+    def time_of_the_gui(self) -> int:
+        return struct.unpack_from("<Q", self.memory, 128 + self.SIDE + 8)[0]
+
+
+@pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("pulses, output, starts", [([], "n", 0), ([(2, 5)], "no", 1), ([(2, 2), (6, 9)], "noo", 2)])
-def test_the_gui_board_is_held_and_starts_anew_in_the_same_guest_time(tmp_path, pulses, output, starts):
+def test_the_gui_board_is_held_and_starts_anew_in_the_same_guest_time(tmp_path, pulses, output, starts, shared):
     assembler, linker = os.environ.get("BFIN_AS") or tool("bfin-elf-as"), os.environ.get("BFIN_LD") or tool("bfin-elf-ld")
     if not (SIM.is_file() and assembler and linker):
         pytest.skip("requires the Blackfin assembler, linker and simulator")
@@ -202,6 +232,10 @@ def test_the_gui_board_is_held_and_starts_anew_in_the_same_guest_time(tmp_path, 
     cfi = "/core/bfin_ebiu_amc/cfi@0/"
     (tmp_path / "board.hw").write_text("".join(cfi + line + "\n" for line in (
         "reg 0 2", "cmdset 2", "size 0x200000", "width 16", "erase_regions 32 0x10000")))
+    extra, memory = {}, None
+    if shared:
+        memory = SharedMemory(tmp_path / "shm")
+        extra["BFIN_COSIM_SHM"] = "shm"
     with socket.create_server(("127.0.0.1", 0)) as server:
         server.settimeout(30)
         sim = subprocess.Popen(
@@ -209,22 +243,30 @@ def test_the_gui_board_is_held_and_starts_anew_in_the_same_guest_time(tmp_path, 
              "--hw-board-file", "board.hw", "p.elf"],
             cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=clean_env(BFIN_COSIM=f"127.0.0.1:{server.getsockname()[1]}", BFIN_CFI_DUMP="flash.bin",
-                          BFIN_EXIT_AFTER_TICKS=str(12 * 400_000)))
+                          BFIN_EXIT_AFTER_TICKS=str(12 * 400_000), **extra))
         gui, _ = server.accept()
         with gui:
             gui.settimeout(30)
             assert receive(gui)[0] == HELLO
             # MAIN's side: its whole 20 ms at once, so the pulses are in the socket long before they are due
+            if shared:
+                (tmp_path / "shm").unlink()             # as MAIN does; the restart needs it all the same
             for t in range(0, 20 * MS + 1, MS // 10):
+                data = b""
                 for low, high in pulses:
                     if t == low * MS:
-                        gui.sendall(message(RESET, t, b"\0"))
+                        data += message(RESET, t, b"\0")
                     if t == high * MS:
-                        gui.sendall(message(RESET, t, b"\1"))
-                gui.sendall(message(TIME, t))
+                        data += message(RESET, t, b"\1")
+                if shared:
+                    memory.send(data, t)
+                else:
+                    gui.sendall(data + message(TIME, t))
             times = []
-            while (got := receive(gui)) is not None:
-                times.append(got[1])
+            while (got := receive(gui) if not shared else gui.recv(64) or None) is not None:
+                times.append(got[1] if not shared else memory.time_of_the_gui())
+            if shared:
+                times.append(memory.time_of_the_gui())
         out, err = sim.communicate(timeout=30)
     assert out == output, err
     assert err.count("the board starts anew at guest t=") == starts

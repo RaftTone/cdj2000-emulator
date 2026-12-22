@@ -192,6 +192,7 @@ virtual clock's timers itself, and before each of them it also woke every other
 timer list's owner, the main loop included, which then wanted the BQL the vCPU
 thread was holding. Now only a list with an expired timer is woken. The timers
 and their times are the same.
+
 `qemu-sh4-mem-timing.patch` gives a memory access of MAIN the time the SH7764
 spends on it (`target/sh4/cdj-mem.c`; RUNNING.md, "Memory waits"). It is off
 unless `CDJ_MAIN_MEM=1` or `CDJ_MAIN_MEM_LOG` is set, and it needs `-icount`:
@@ -755,12 +756,6 @@ still have it.
     the frame; `BFIN_PPI_SCANOUT_TEAR=N` forces a torn frame as a positive control. Off by default; paced time bases only; `BFIN_PPI_DMA_DELAY`
     still overrides it. See RUNNING.md, "What the glass shows while the GUI draws".
 
-20. `34-gdb-17.2-cosim-board-reset.patch`: the GUI board's reset line under co-simulation, message type 5 (RESET) of
-    `emulator/qemu/cdj2000_cosim.c`, sent by MAIN with `CDJ_GUI_RESET=1`. While the line is low the board executes
-    nothing and only keeps time with MAIN; when MAIN lets it go the simulator starts itself anew (`execvp` with the same
-    arguments), so every register and memory is as at power-on, while the guest time, the socket and the flash's
-    contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
-    since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".
 20. `34-gdb-17.2-cosim-shared-memory.patch`: `BFIN_COSIM_SHM=<path>` maps the memory MAIN shares
     (`emulator/qemu/cdj_cosim_shm.h`; the patch carries a copy, `tests/test_cosim_shm.py` keeps them equal) and puts
     the messages of patch 14 there, leaving the socket to wake a board that sleeps. The same messages at the same
@@ -770,7 +765,15 @@ still have it.
     event. A step used to end an IDLE early, at whatever guest time the two hosts' schedules put it (the PLL relock
     at boot, 5 ms, was over after 50 us), so two runs of one input were not the same.
     `tests/test_cosim_parked_step.py`, without firmware. Without `BFIN_COSIM` nothing changes.
-20. `20-gdb-17.2-cfi-faults.patch`: `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`, `BFIN_CFI_ERASE_FAIL`,
+
+22. `20-gdb-17.2-cfi-faults.patch`: `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`, `BFIN_CFI_ERASE_FAIL`,
     `BFIN_CFI_PROGRAM_FAIL` and `BFIN_CFI_CUT` do for the GUI's flash what `qemu-pflash-cfi02-faults.patch` does
     for MAIN's (`sim/common/dv-cfi.c`). Off by default: every operation then ends at once, as before.
     `tests/test_bfin_flash_faults.py` runs a small guest against it.
+
+23. `36-gdb-17.2-cosim-board-reset.patch`: the GUI board's reset line under co-simulation, message type 5 (RESET) of
+    `emulator/qemu/cdj2000_cosim.c`, sent by MAIN with `CDJ_GUI_RESET=1`. While the line is low the board executes
+    nothing and only keeps time with MAIN; when MAIN lets it go the simulator starts itself anew (`execvp` with the same
+    arguments), so every register and memory is as at power-on, while the guest time, the socket, the memory of
+    patch 34 and the flash's contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
+    since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".

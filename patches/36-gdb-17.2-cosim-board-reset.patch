@@ -1,6 +1,6 @@
 --- a/sim/bfin/interp.c
 +++ b/sim/bfin/interp.c
-@@ -1511,6 +1511,7 @@
+@@ -1512,6 +1512,7 @@
  #define BFIN_COSIM_RECORD 2
  #define BFIN_COSIM_REQUEST 3
  #define BFIN_COSIM_HELLO 4
@@ -8,7 +8,7 @@
  #define BFIN_COSIM_HEADER 20
  #define BFIN_COSIM_PAYLOAD_MAX 8192
  
-@@ -1534,6 +1535,9 @@
+@@ -1535,6 +1536,9 @@
    int64_t reported;		/* ours, as far as MAIN knows */
    int64_t promised;		/* the promise we last sent */
    int64_t next_ticks;		/* when the run loop has to step */
@@ -18,16 +18,16 @@
    struct bfin_cosim_due *head, *tail;
    void (*inject) (void *, const unsigned char *, unsigned);
    void *inject_ctx;
-@@ -1542,7 +1546,7 @@
-   size_t in_len;
-   unsigned long steps, waits, records, requests, early, late;
-   double wait_s;
+@@ -1547,7 +1551,7 @@
+   CdjCosimShm *shm;		/* NULL: everything on the socket */
+   int64_t spin;			/* ns to look before sleeping */
+ #endif
 -} bfin_cosim = { .enabled = -1, .fd = -1 };
 +} bfin_cosim = { .enabled = -1, .fd = -1, .reset_due = -1, .release_due = -1 };
  
  int
  bfin_cosim_enabled (void)
-@@ -1658,6 +1662,92 @@
+@@ -1675,6 +1679,123 @@
  }
  
  #ifndef _WIN32
@@ -76,6 +76,34 @@
 +  exit (2);
 +}
 +
++/* BFIN_COSIM_SHM: memory MAIN shares, for everything but wake-ups.  MAIN
++   unlinks the file once this board has it, so a restart gets it by an fd.  */
++static CdjCosimShm *
++bfin_cosim_share (void)
++{
++  const char *path = getenv ("BFIN_COSIM_SHM");
++  const char *spin = getenv ("BFIN_COSIM_SPIN_US");
++  CdjCosimShm *shm;
++  char kept[32];
++  int fd;
++
++  if (!path || !*path)
++    return NULL;
++  shm = cdj_cosim_shm_map (path, false);
++  if (!shm)
++    fprintf (stderr, "bfin-cosim: cannot map %s; everything goes over the"
++	     " socket\n", path);
++  else if (strncmp (path, "/dev/fd/", 8) != 0
++	   && (fd = open (path, O_RDWR)) >= 0)
++    {
++      snprintf (kept, sizeof (kept), "/dev/fd/%d", fd);
++      setenv ("BFIN_COSIM_SHM", kept, 1);
++    }
++  bfin_cosim.spin = (spin && *spin ? strtoll (spin, NULL, 0)
++		     : CDJ_COSIM_SPIN_US) * 1000;
++  return shm;
++}
++
 +/* The start of a board that was reset: 0 if this is a power-on.  */
 +static int
 +bfin_cosim_resumed (SIM_DESC sd)
@@ -110,6 +138,9 @@
 +	bfin_stats.exit_after_ticks = 1;
 +    }
 +  bfin_cosim.next_ticks = sim_events_time (sd);
++  if (getenv ("BFIN_COSIM_SHM") && *getenv ("BFIN_COSIM_SHM")
++      && !(bfin_cosim.shm = bfin_cosim_share ()))
++    exit (2);			/* MAIN goes on using it */
 +  bfin_cosim.active = 1;
 +  fprintf (stderr, "bfin-cosim: the board starts anew at guest t=%.6f\n",
 +	   state.now / 1e9);
@@ -120,7 +151,7 @@
  static void
  bfin_cosim_connect (SIM_DESC sd)
  {
-@@ -1669,6 +1759,10 @@
+@@ -1686,6 +1807,10 @@
    unsigned port;
    int tries, one = 1;
  
@@ -131,7 +162,7 @@
    if (colon)
      {
        size_t n = (size_t) (colon - spec);
-@@ -1706,10 +1800,7 @@
+@@ -1723,26 +1848,15 @@
        exit (2);
      }
    setsockopt (bfin_cosim.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof (one));
@@ -142,7 +173,24 @@
    bfin_cosim.epoch = sim_events_time (sd);
    bfin_cosim.peer = bfin_cosim.reported = 0;
    bfin_cosim.peer_promise = bfin_cosim.promised = 0;
-@@ -1727,7 +1818,9 @@
+   {
+-    /* BFIN_COSIM_SHM: memory MAIN shares, for everything but wake-ups.  */
+-    const char *path = getenv ("BFIN_COSIM_SHM");
+-    const char *spin = getenv ("BFIN_COSIM_SPIN_US");
+-    CdjCosimShm *shm = path && *path ? cdj_cosim_shm_map (path, false) : NULL;
++    CdjCosimShm *shm = bfin_cosim_share ();
+ 
+-    if (path && *path && !shm)
+-      fprintf (stderr, "bfin-cosim: cannot map %s; everything goes over the"
+-	       " socket\n", path);
+     bfin_cosim_send (BFIN_COSIM_HELLO, 0, (const unsigned char *) "S",
+ 		     shm != NULL);
+-    bfin_cosim.spin = (spin && *spin ? strtoll (spin, NULL, 0)
+-		       : CDJ_COSIM_SPIN_US) * 1000;
+     bfin_cosim.shm = shm;
+   }
+   bfin_cosim.next_ticks = bfin_cosim_ticks (bfin_cosim.quantum / 2);
+@@ -1758,7 +1872,9 @@
  {
    size_t at = 0;
  
@@ -153,10 +201,11 @@
      {
        const unsigned char *head = bfin_cosim.in + at;
        unsigned type = head[4];
-@@ -1764,6 +1857,15 @@
+@@ -1794,6 +1910,15 @@
+ 	    bfin_cosim.head = due;
  	  bfin_cosim.tail = due;
  	  bfin_cosim.records++;
- 	}
++	}
 +      if (type == BFIN_COSIM_RESET && len == 1)
 +	{
 +	  int64_t due = (int64_t) t + bfin_cosim.quantum;
@@ -165,20 +214,29 @@
 +	    bfin_cosim.release_due = due;
 +	  else if (!head[BFIN_COSIM_HEADER] && bfin_cosim.reset_due < 0)
 +	    bfin_cosim.reset_due = due;
-+	}
+ 	}
        /* Every message says how far MAIN has got; a TIME with a payload also
  	 says MAIN sends nothing before that time.  */
-       if ((int64_t) t > bfin_cosim.peer)
-@@ -1792,7 +1894,7 @@
- bfin_cosim_drain (void)
- {
- #ifndef _WIN32
+@@ -1830,7 +1955,8 @@
+       int64_t promise = atomic_load (&peer->promise);
+       size_t got;
+ 
+-      while (bfin_cosim.active
++      bfin_cosim_parse ();	/* what the board before a reset had read */
++      while (bfin_cosim.active && bfin_cosim.release_due < 0
+ 	     && (got = cdj_cosim_shm_get (peer, bfin_cosim.in + bfin_cosim.in_len,
+ 					  sizeof (bfin_cosim.in)
+ 					  - bfin_cosim.in_len)) > 0)
+@@ -1844,7 +1970,7 @@
+ 	bfin_cosim.peer_promise = promise;
+       return;
+     }
 -  while (bfin_cosim.active)
 +  while (bfin_cosim.active && bfin_cosim.release_due < 0)
      {
        ssize_t got;
  
-@@ -1912,6 +2014,37 @@
+@@ -1974,6 +2100,43 @@
    bfin_cosim.promised = promise;
  }
  
@@ -201,7 +259,13 @@
 +	  now = bfin_cosim.peer_promise + bfin_cosim.quantum;
 +	  bfin_cosim_report (now, now);
 +	}
-+      poll (&wait, 1, 1000);
++      if (!bfin_cosim.shm)
++	poll (&wait, 1, 1000);
++      else if (cdj_cosim_shm_wait (bfin_cosim.shm, 1, bfin_cosim.fd,
++				   now - bfin_cosim.quantum,
++				   now - bfin_cosim.quantum / 2,
++				   bfin_cosim.spin) < 0)
++	bfin_cosim_lost ("MAIN closed the link");
 +      bfin_cosim_drain ();
 +    }
 +#endif
@@ -216,7 +280,7 @@
  /* Take what MAIN sent, hand over the records that are due, tell MAIN where
     this board is and what it promises, and wait while it is a whole latency
     ahead of what MAIN has promised.  */
-@@ -1931,7 +2064,7 @@
+@@ -1993,7 +2156,7 @@
    if (now - bfin_cosim.reported >= bfin_cosim.quantum / 2
        || promise > bfin_cosim.promised)
      bfin_cosim_report (now, promise);
@@ -225,7 +289,7 @@
  	 && now >= bfin_cosim.peer_promise + bfin_cosim.quantum)
      {
  #ifndef _WIN32
-@@ -1953,6 +2086,8 @@
+@@ -2023,6 +2186,8 @@
      }
    if (wall != 0)
      bfin_cosim.wait_s += bfin_wall_seconds () - wall;
@@ -234,7 +298,7 @@
    if (!bfin_cosim.active)
      return;
    next = bfin_cosim.peer_promise + bfin_cosim.quantum;
-@@ -1969,6 +2104,8 @@
+@@ -2039,6 +2204,8 @@
      next = promise;
    if (bfin_cosim.head && bfin_cosim.inject && bfin_cosim.head->due < next)
      next = bfin_cosim.head->due;
@@ -243,7 +307,7 @@
    bfin_cosim.next_ticks = bfin_cosim_ticks (next);
    if (bfin_cosim.next_ticks <= sim_events_time (sd))
      bfin_cosim.next_ticks = sim_events_time (sd) + 1;
-@@ -2260,6 +2397,7 @@
+@@ -2339,6 +2506,7 @@
        return 0;
      }
  
@@ -253,7 +317,7 @@
        free_state (sd);
 --- a/sim/common/dv-cfi.c
 +++ b/sim/common/dv-cfi.c
-@@ -916,7 +916,37 @@
+@@ -1098,7 +1098,37 @@
  static struct cfi *cfi_dump_device;
  static const char *cfi_dump_path;
  
@@ -291,11 +355,11 @@
  cfi_dump_at_exit (void)
  {
    FILE *out;
-@@ -963,6 +993,7 @@
+@@ -1145,6 +1175,7 @@
    set_hw_delete (me, cfi_delete_callback);
  
    attach_cfi_regs (me, cfi);
 +  cfi_resume (cfi);
+   cfi_faults_init ();
  
    /* Initialize the CFI.  */
-   cfi->state = CFI_STATE_READ;
