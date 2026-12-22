@@ -21,6 +21,7 @@ licence of each.
 | `qemu-icount-mips-round.patch` | QEMU 11.x, after the MIPS patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-sh4-delay-slot-irq.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-sh4-mem-timing.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
+| `qemu-pflash-cfi02-faults.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -285,6 +286,18 @@ an odd ROM address with no firmware: without the patch the halfword there,
 0x0900, is an illegal instruction (0x180); with it the handler reads 0x0E0,
 and `TEA` and `SPC` hold the odd address. It is made against a tree with
 the patches above applied (`translate.c` carries the TCG fast paths).
+
+---
+
+## `qemu-pflash-cfi02-faults.patch`: a flash chip that is slow, fails or loses its power
+
+QEMU's AMD flash erases a sector in half a millisecond, programs a word in no
+time and always succeeds. The `CDJ_FLASH_*` switches ("Hardware that fails at
+power-on" in `RUNNING.md`) give it the data sheet's times, a worn area that
+hangs or ends with DQ5, bits that read back unstable, and a power cut in the
+middle of an erase or a program whose half-done sector is written to a file for
+the next cold boot. With none of them set the model runs QEMU's own code.
+`tests/test_flash_faults.py` drives the chip over qtest, without firmware.
 
 ---
 
@@ -757,3 +770,7 @@ still have it.
     event. A step used to end an IDLE early, at whatever guest time the two hosts' schedules put it (the PLL relock
     at boot, 5 ms, was over after 50 us), so two runs of one input were not the same.
     `tests/test_cosim_parked_step.py`, without firmware. Without `BFIN_COSIM` nothing changes.
+20. `20-gdb-17.2-cfi-faults.patch`: `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`, `BFIN_CFI_ERASE_FAIL`,
+    `BFIN_CFI_PROGRAM_FAIL` and `BFIN_CFI_CUT` do for the GUI's flash what `qemu-pflash-cfi02-faults.patch` does
+    for MAIN's (`sim/common/dv-cfi.c`). Off by default: every operation then ends at once, as before.
+    `tests/test_bfin_flash_faults.py` runs a small guest against it.

@@ -1418,7 +1418,9 @@ The board itself takes a long list of its own, all read with `getenv` in
 `CDJ_SD_READ_BPS`, `CDJ_USB_READ_BPS` and `CDJ_READ_LOG` (the media's read
 rate in guest time and a log of the reads; "Media read speed" below),
 `CDJ_STRESS`, `CDJ_STRESS_SEED` and the knobs it presets (media latency and
-stalls, MAIN stalls, DSP lag; "Stress mode" below),
+stalls, MAIN stalls, DSP lag; "Stress mode" below), the power-on faults
+(`CDJ_FLASH_*`, `CDJ_DSP_HPI_*`, `CDJ_DSP_HINT_BUSY_S`, `CDJ_USB_STOP_HELD_S`,
+`CDJ_COSIM_DROP_REQUESTS_FROM_S`; "Hardware that fails at power-on" below),
 `CDJ_DSP_ABSENT`, `CDJ_USB_ABSENT`, `CDJ_ATAPI_ABSENT`, `CDJ_BUS_TRACE`,
 `CDJ_USBH_TRACE` (the USB host module: registers, packets, DMA),
 `CDJ_PANEL_SCIF_TRACE`, `CDJ_DMAC_TRACE`, `CDJ_WATCH` (writes to a word, with
@@ -1835,6 +1837,79 @@ Limits: the restarted GUI boots the image the run was started with, also if its 
 (the flash's contents themselves are kept); the other MAIN peripherals keep their registers over a reset of MAIN;
 the frame archive counts from f000001 again after a restart, sort it by the time in the name; `cdj-gui-run` does not
 model the line and says so.
+### Hardware that fails at power-on
+
+The board model is a player in good order: no key is stuck, the DSP answers at
+once, and a flash sector is erased in half a millisecond. These switches take
+that away, to see what a firmware does on a player that is not. All are off by
+default, and off changes nothing. They are for the CDJ-2000 (`cdj2000-main`);
+the board and DSP faults are ignored with a warning on the NXS profile. A value
+that does not parse stops the board. Example, a deck whose flash needs 5 s for
+an erase and whose power goes in the middle of one:
+
+```
+CDJ_FLASH_ERASE_MS=5000 python -m tools.cdj_main.boot_vm --cosim --firmware flash.bin ...
+CDJ_FLASH_CUT=erase:0x3e0000:50 CDJ_FLASH_SAVE=$PWD/cut.bin python -m tools.cdj_main.boot_vm --cosim ...
+CDJ_FLASH_WEAK=<the range the cut printed> python -m tools.cdj_main.boot_vm --cosim --firmware $PWD/cut.bin ...
+```
+
+**The board** (`emulator/qemu/cdj2000_faults.c`; each prints when it acts)
+
+| variable | does |
+|---|---|
+| `CDJ_USB_STOP_HELD_S=S` | the USB STOP key's line (port I bit 1, active low) is held for the first S guest seconds. Unlike `CDJ_NO_PANEL`, which reads the same bit low for good and also stops the panel, the panel keeps sending |
+| `CDJ_DSP_HINT_BUSY_S=[FROM:]TO` | the DSP's HINT line reads high ("no answer") from guest second FROM (0) to TO; TO < 0 is for good |
+| `CDJ_DSP_HPI_HANG=1` | no DMA into the DSP's host port ever ends (DE stays, TE never comes); the CPU runs on |
+| `CDJ_DSP_HPI_STALL=FIRST:COUNT:RELEASE` | DMA number FIRST into the host port, counted from power-on, and the COUNT - 1 after it (< 0: all) stop on a bus cycle whose ready never comes. The SDRAM shares that bus, so the CPU hangs at its next access to either; it then stands at `0xbb000000` with interrupts blocked while guest time and the GUI run on. FIRST 0: the DSP is dead from power-on. RELEASE 1: the DSP's RESET pin, low with the channel stopped, ends the cycle and the DSP boots again; 2: it ends the cycle, the DSP stays dead; 0: it does nothing. Wins over `CDJ_DSP_HPI_HANG` |
+| `CDJ_DSP_RDY_ALWAYS=1` | a wait register of area 3 (CS3WCR) with IW = 0 changes nothing. Without it, IW = 0 takes the ready pin out, as the manual says: an access to a dead host port then ends by itself, reads give junk and writes are lost |
+| `CDJ_DSP_BOOT_LOG=1` | logs the DSP's boot pins and RESET |
+| `CDJ_COSIM_DROP_REQUESTS_FROM_S=S` | from guest second S on, nothing the GUI sends reaches MAIN (`--cosim`): one direction of the cable is open. The census line counts what was dropped |
+
+**MAIN's flash** (`patches/qemu-pflash-cfi02-faults.patch`). Any of these
+switches puts the chip on its slow path: while it is busy, reads give the status
+(DQ7 inverted, DQ6 toggling, DQ5 after a failure, DQ3 in an erase) and commands
+are ignored.
+
+| variable | does |
+|---|---|
+| `CDJ_FLASH_TIMING=typ\|max` | the data sheet's times, typical or longest: sector erase 0.7 s / 15 s, word program 11 us / 360 us. Before an erase the chip programs the whole sector to 0, which the erase time does not include |
+| `CDJ_FLASH_ERASE_MS=N`, `CDJ_FLASH_PROGRAM_US=N` | a sector erase, a program command takes N, in the worn area |
+| `CDJ_FLASH_ERASE_FAIL=hang\|dq5\|noop`, `CDJ_FLASH_PROGRAM_FAIL=...` | in the worn area the operation never ends; ends with DQ5 and waits for a reset command; or ends well with nothing done. With `dq5` an erase leaves the sector at 0, a program the word as it was |
+| `CDJ_FLASH_SLOW_FROM=FROM[:TO]` | the worn area, as chip offsets. Default: the whole chip |
+| `CDJ_FLASH_WEAK=FROM:TO[:PERMILLE[:SEED]]` | bits in that range read back differently from one read to the next, PERMILLE of them (repeatable). An erase that completes heals the sector |
+| `CDJ_FLASH_CUT=erase:OFFSET[:PERCENT]`, `program:OFFSET[:PERCENT]`, `time:S` | the power goes PERCENT (50) of the way through the first erase of that sector or program of that word, or at guest second S. QEMU ends there |
+| `CDJ_FLASH_SAVE=PATH` | writes the 4 MiB chip at the end of the run, or as the cut left it. Boot it with `--firmware`. The cut's log line prints the `CDJ_FLASH_WEAK` range to go with it |
+| `CDJ_FLASH_LOG=1` | one line per erase and program run, with times |
+
+**The GUI's flash** (`patches/20-gdb-17.2-cfi-faults.patch`, passed with
+`--gui-env`): `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`,
+`BFIN_CFI_ERASE_FAIL=hang|dq5`, `BFIN_CFI_PROGRAM_FAIL=hang|dq5`,
+`BFIN_CFI_CUT=erase:OFFSET|program:OFFSET`, the same ideas for the whole part.
+The cut leaves the sector at 0 or the word half programmed, ends the simulator
+and writes `BFIN_CFI_DUMP`.
+
+Where the numbers come from, and what is not known:
+
+- The chip on the MAIN board is not identified. The firmware never asks for its
+  ID; its commands and its sector map (63 x 64 KB and 8 x 8 KB, top boot) are
+  those of the Am29LV320DT class. The times above are that part's data sheet
+  (AMD 23579, the S29AL032D sheet agrees), not a measurement of a deck.
+- What a cut leaves in a sector is a guess that follows the order the data sheet
+  gives: words programmed to 0 first, then more and more bits back at 1. The
+  sheet only says that an interrupted operation has to be started again.
+- That the SDRAM hangs with a stuck host-port cycle, and what an access gives
+  with IW = 0, are read from the SH7764 manual (section 11, 11.4.14), not
+  measured.
+- A MAIN that polls for good (a stuck DMA, an erase that never ends) runs far
+  slower than one that works: 7 to 18 s of wall clock per guest second with
+  `--cosim`. The GUI shows its error at about 15 guest seconds, so give such a
+  run `--seconds 420`.
+- With `CDJ_DSP_CORE=c6727` the RESET pin does not restart the core, so
+  RELEASE 1 is of use only with the behavioural DSP. A dead DSP may still raise
+  its interrupt line.
+- The GUI's first-stage loader in sector 0 is not emulated: `--gui-flash` starts
+  from the boot stream at 0x10000, so a GUI flash that a cut has damaged shows
+  whether the stream still parses, not what the loader would do.
 
 ### Who reads the stick (`CDJ_USB_XFER_LOG=1`)
 
