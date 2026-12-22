@@ -115,7 +115,8 @@ python -m tools.cdj_main.anlz_cues runs/cards/cuefix/stick          # list every
 ```
 
 `rb_card` and `stick_card` need a rekordbox library or a real stick, and the library's analysis files hold no cues.
-`cue_fixture` writes the whole export itself from a JSON spec, with no rekordbox, ffmpeg or third-party music, and the
+`cue_fixture` writes the whole export itself from a JSON spec, with no rekordbox, ffmpeg or third-party music (a track
+with `"mp3": 320` needs ffmpeg; `"noise": 0.1` marks every sample), and the
 same spec gives the same files byte for byte. Per track: a WAV whose kick, downbeat click and phrase tone sit on exact
 samples; `export.pdb` (title, key, BPM, playlist; rb_card's PDB editing); and the `.DAT` / `.EXT` in the folder the
 player computes from the path (`anlz_path.py`), with PQTZ (one entry per beat), PWAV, PWV2, PWV3 and the cue lists.
@@ -353,6 +354,28 @@ which pixels move by themselves.
 
 A mask from a different world erases exactly the fields that carry the evidence,
 so a mask is only usable against the run it was made for.
+
+## Accept or refuse an emulator build
+
+`python -m tools.cdj_main.regress --out runs/regress/NAME` plays stock firmware through three runs of one deck, one after
+the other, and prints one PASS / FAIL line per scenario; exit code 0 is all passed, 1 a failure, 2 something missing.
+`CDJ_QEMU` and `CDJ_BFIN_SIM` pick the build. `--only link` is the two-deck run: two decks at once, so twice the load, and
+not part of the default. The scenarios are in the tool's own help text.
+
+It builds its own card (`cue_fixture`, synthetic, with noise in the tracks so that every stretch of the DAC tap names
+its place in the track) and needs the firmware and ffmpeg. `results.json` keeps the SHA-256 of the QEMU binary and the
+numbers behind the lines. On an Apple Silicon Mac the default takes 6 to 7 minutes.
+
+On stock 4.33 (22.12.2026, three runs, two builds) all seven lines pass: the WAV bit for bit from sample 138 on (after the
+load the DSP fades the first 3 ms in; after CUE it plays from sample 0), HOT CUE B from sample 705976 when it is called from
+the card and from 705600, its exact place, at every later press, loop turns of 88200 samples with an 85-sample blend at the
+seam, the MP3 95 dB from ffmpeg's decode. Two runs of one build are not the same run: the host sends the keys, so each
+arrives up to a second of guest time earlier or later, and with it move the place of the pause and the length of each
+stretch. What the firmware makes of a key did not differ.
+
+Its limits: it says what the emulated deck does, not that a real one does the same. The firmware's own habits are written
+into the checks (after a pause it goes on up to 13 CD frames further back, a loop may be a CD frame off four beats), so a line passes when the
+emulator still does what it did, sample for sample where that is possible. Nothing here looks at the picture.
 
 ## Diagnostics
 

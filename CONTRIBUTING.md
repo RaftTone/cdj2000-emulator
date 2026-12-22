@@ -34,6 +34,8 @@ is the style to follow.
 * Run `python -m pytest tests/ -q`. CI runs it on Python 3.10 and 3.12, without
   firmware, and also checks that the GDB patches still apply to a pristine
   `gdb-17.2`.
+* If you changed the board, the DSP core or the co-simulation and have the firmware, run
+  `python -m tools.cdj_main.regress` (RUNNING.md, "Accept or refuse an emulator build") and give its lines.
 * Read [CHANGE_SCOPE.md](CHANGE_SCOPE.md): it says which code belongs to the
   CDJ-2000 profile, which to NXS and which to both. `emulator/qemu/cdj2000_main.c`
   serves both, so a change there must be tested against `cdj2000-main` and
