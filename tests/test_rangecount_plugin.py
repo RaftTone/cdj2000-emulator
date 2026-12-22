@@ -105,10 +105,16 @@ def test_marks_and_total(tmp_path):
                                 "prof=prof.txt")
     lines = [line.split() for line in stderr.splitlines()
              if line.startswith("rangecount ")]
-    marks = [int(count) for _, where, count in lines if where == "0x2"]
+    marks = [int(count) for _, where, count, _ in
+             (line for line in lines if line[1] == "0x2")]
     # The mark sees the count with its own instruction included: mov, dt
     # gives 2, and each further pass adds dt and bf.
     assert marks == [2, 4, 6, 8, 10]
+    # Every instruction to the end of the mark's block: mov, dt, bf, then
+    # dt, bf per pass.
+    alls = [int(every) for _, where, _, every in
+            (line for line in lines if line[1] == "0x2")]
+    assert alls == [3, 5, 7, 9, 11]
     # mov, five dt and bf pairs, sleep.
     assert ["rangecount", "total", "12"] in lines
     # The profile charges whole translation blocks on entry.  QEMU translates

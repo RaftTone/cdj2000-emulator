@@ -1,0 +1,51 @@
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -153,8 +153,18 @@ int64_t icount_get(void)
+     return icount;
+ }
+ 
++/*
++ * CDJ_ICOUNT_MIPS: picoseconds per instruction instead of 2^shift ns, so a
++ * fixed-shift run can take any instruction rate, not only 1000/2^N MIPS.
++ * 0 (unset) keeps the shift.
++ */
++static int64_t icount_ps;
++
+ int64_t icount_to_ns(int64_t icount)
+ {
++    if (icount_ps) {
++        return icount * icount_ps / 1000;
++    }
+     return icount << qatomic_read(&timers_state.icount_time_shift);
+ }
+ 
+@@ -224,6 +234,9 @@ static void icount_adjust_vm(void *opaque)
+ 
+ int64_t icount_round(int64_t count)
+ {
++    if (icount_ps) {
++        return (count * 1000 + icount_ps - 1) / icount_ps;
++    }
+     int shift = qatomic_read(&timers_state.icount_time_shift);
+     return (count + (1 << shift) - 1) >> shift;
+ }
+@@ -458,6 +471,19 @@ bool icount_configure(QemuOpts *opts, Error **errp)
+     icount_align_option = align;
+ 
+     if (time_shift >= 0) {
++        const char *mips = getenv("CDJ_ICOUNT_MIPS");
++
++        if (mips) {
++            char *end;
++            double rate = strtod(mips, &end);
++
++            if (end == mips || *end || !(rate >= 1 && rate <= 1e6)) {
++                error_setg(errp, "CDJ_ICOUNT_MIPS=%s: want 1..1000000 "
++                           "million instructions per second", mips);
++                return false;
++            }
++            icount_ps = (int64_t)(1e6 / rate + 0.5);
++        }
+         timers_state.icount_time_shift = time_shift;
+         icount_enable_precise();
+         return true;

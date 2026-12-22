@@ -54,7 +54,8 @@ def _connect(address, process, log, deadline):
 
 
 @contextmanager
-def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
+def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool | str = False,
+            env: dict | None = None):
     if not QEMU.is_file():
         pytest.skip('requires the custom QEMU build')
     # A short directory: Unix socket paths are limited to about 104 bytes.
@@ -78,7 +79,8 @@ def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
             if icount:
                 # Guest time from instructions only: what the guest does
                 # between two timer ticks is the same on every host.
-                command += ['-icount', 'shift=0,sleep=off']
+                command += ['-icount', icount if isinstance(icount, str)
+                            else 'shift=0,sleep=off']
         command += ['-qtest', f'{chardevs[0]},server=on,wait=off',
                     '-qmp', f'{chardevs[1]},server=on,wait=off']
         # QEMU logs every qtest command to stderr.  A file takes it: a pipe
@@ -87,7 +89,8 @@ def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
         log = root / 'stderr.txt'
         with open(log, 'wb') as stderr:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=stderr)
+                                       stdout=subprocess.DEVNULL, stderr=stderr,
+                                       env=env and {**os.environ, **env})
         try:
             deadline = time.monotonic() + 10
             with _connect(addresses[0], process, log, deadline) as qtest, \
@@ -327,3 +330,41 @@ def test_intc_selects_higher_priority_pending_tmu_vector():
         else:
             pytest.fail('the guest did not accept a TMU interrupt')
         assert vector == 0x5a0  # TMU1, despite its later source order
+
+
+# A counter loop: R1 = 0x04002000; R0 = 0; loop: R0 += 1, @R1 = R0, BRA loop
+# with a NOP in its delay slot. Four instructions per turn.
+_COUNTER_ROM = struct.pack('<6HI', 0xd102, 0xe000, 0x7001, 0x2102, 0xaffc,
+                           0x0009, 0x04002000)
+
+
+@pytest.mark.parametrize('mips, expected', [(None, 250), ('162', 162), ('216.5', 216.5)])
+def test_icount_mips_sets_the_guest_instruction_rate(mips, expected):
+    """qemu-icount-mips.patch: CDJ_ICOUNT_MIPS replaces -icount's 2^shift ns."""
+    env = {'CDJ_ICOUNT_MIPS': mips} if mips else None
+    with machine(_COUNTER_ROM, icount='shift=2,sleep=off', env=env) as (request, execute):
+        request('writel 0xffd80008 0xffffffff')  # TMU0 free-running at P-phi/4
+        request('writel 0xffd8000c 0xffffffff')
+        request('writew 0xffd80010 0')  # TCR: the channel counts once written
+        request('writeb 0xffd80004 1')
+        execute('cont')
+        time.sleep(.3)
+        execute('stop')
+        turns = request('readl 0x04002000')
+        ticks = 0xffffffff - request('readl 0xffd8000c')
+        assert turns > 100000
+        # 13.5 MHz TMU ticks against four instructions a turn (+2 to start).
+        rate = (4 * turns + 2) / (ticks / 13.5)
+        assert rate == pytest.approx(expected, rel=.002)
+
+
+def test_icount_mips_refuses_a_bad_rate():
+    if not QEMU.is_file():
+        pytest.skip('requires the custom QEMU build')
+    result = subprocess.run(
+        [str(QEMU), '-M', 'cdj2000nxs-main', '-display', 'none', '-nodefaults',
+         '-icount', 'shift=2,sleep=off', '-S'],
+        env={**os.environ, 'CDJ_ICOUNT_MIPS': '0'}, capture_output=True,
+        text=True, timeout=10)
+    assert result.returncode != 0
+    assert 'CDJ_ICOUNT_MIPS=0' in result.stderr

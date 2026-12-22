@@ -194,7 +194,11 @@ Then pass it to QEMU, for example through `boot_vm.py`:
 ```
 
 - `lo` and `hi` bound the range. `hi` is exclusive.
-- Each `mark` (up to 16) prints `rangecount MARK COUNT` to stderr.
+- Each `mark` (up to 16) prints `rangecount MARK COUNT ALL` to stderr: ALL is
+  every instruction run so far, in the range or not, to the end of the mark's
+  translation block. With the range on MAIN's spinning idle task,
+  `1 - dCOUNT/dALL` between two marks is the CPU load (RUNNING.md, "SH-4 at
+  deck speed").
 - `prof=FILE` also writes a profile: one `ADDRESS COUNT` line for each 16-byte
   block of the range. It charges whole translation blocks, so it is an
   approximation. The mark counts and the total are exact.
