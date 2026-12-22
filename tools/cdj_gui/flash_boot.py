@@ -34,6 +34,7 @@ from pathlib import Path
 
 from .firmware import (BLACKFIN_BF531_ENTRY_POINT, BLACKFIN_BF533_ENTRY_POINT,
                        blocks_memory_spans, build_blackfin_elf, parse_boot_stream)
+from tools.paths import FIRMWARE
 
 ROOT = Path(__file__).resolve().parents[2]
 BODY_AT = 0x10000          # where the GUI's updater programs the body
@@ -52,7 +53,7 @@ def bank0_shift(image: bytes) -> int | None:
     the 64 KiB gap in front of the tail leaves the banks where they were
     (NEW FIRMWARE rc5: stream 0x2206 longer, first bank still at 0xEBBA0), and
     a wrong shift makes the accelerator decline silently."""
-    probe = (ROOT / "firmware/gui-flash-image.bin").read_bytes()[BANK0_AT:BANK0_AT + BANK0_PROBE]
+    probe = (FIRMWARE / "gui-flash-image.bin").read_bytes()[BANK0_AT:BANK0_AT + BANK0_PROBE]
     if image[BANK0_AT:BANK0_AT + BANK0_PROBE] == probe:
         return 0
     at = image.find(probe)
