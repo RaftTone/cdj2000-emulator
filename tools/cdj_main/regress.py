@@ -246,12 +246,17 @@ def link(report: Report, card: Path, port: int) -> Path:
                THEN_B="link:8,rot+4:4,17.0:8,17.0:8,17.0:12,16.0:6",
                ARGS_A=" ".join(tap_env(ROOT / out / "a.wav")), ARGS_B=" ".join(tap_env(ROOT / out / "b.wav")))
     (ROOT / out).mkdir(parents=True, exist_ok=True)
+    for deck in ("a", "b"):
+        (ROOT / out / f"{deck}.wav").unlink(missing_ok=True)        # an old run's tap must not pass for this one's
     with open(ROOT / out / "two-decks.out", "w") as sink:
         subprocess.run(["sh", "scripts/two-decks.sh", str(out), str(port), str(port + 50), str(card)], cwd=ROOT,
                        env=env, stdout=sink, stderr=sink)
     for deck in ("a", "b"):
         if (ROOT / out / deck / "boot_vm.pid").exists():
-            peer_power.power_off(ROOT / out / deck)
+            try:
+                peer_power.power_off(ROOT / out / deck)
+            except SystemExit as error:                             # off already: the other deck still has to go
+                print(error, file=sys.stderr)
     if (ROOT / out / "hub/hub.pid").exists():
         try:
             os.kill(int((ROOT / out / "hub/hub.pid").read_text()), signal.SIGTERM)
