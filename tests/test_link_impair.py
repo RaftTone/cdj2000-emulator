@@ -107,6 +107,21 @@ def test_rules_file_is_read_again_and_a_bad_one_keeps_the_last(workdir):
         hub.close()
 
 
+@pytest.mark.parametrize("bad", [["x"], [{"delay_ms": [5]}], [{"delay_ms": -1}], [{"drop": "half"}], {"drop": 1}, None])
+def test_a_rule_the_hub_could_not_use_keeps_the_last_ones_and_is_reported_once(workdir, bad):
+    hub = hub_with(workdir, [{"delay_ms": 1}])
+    try:
+        path = workdir / "rules.json"
+        path.write_text(json.dumps({"rules": bad}))
+        os.utime(path, (time.time() + 5, time.time() + 5))
+        hub.load_rules()
+        hub.load_rules()
+        assert hub.plan("A", "B", 0, prodj(MAC_A, 50001, 0x28)) == [1_000_000]
+        assert (workdir / "events.jsonl").read_text().count("rules-error") == 1
+    finally:
+        hub.close()
+
+
 def read_msgs(hub, sock, until):
     """Turn the hub's loop and collect its CDJC messages (kind, guest ns, payload) until UNTIL(msgs) or 5 s."""
     buf, msgs, end = bytearray(), [], time.time() + 5
@@ -158,6 +173,36 @@ def test_two_decks_on_the_segment(workdir):
         hub.close()
     (t, _), = [(t, p) for k, t, p in got if k == LH.SYNC_FRAME and p[6:12] == MAC_A]
     assert t == 32_000_000 and summary["impair"] == {"beats:delay": 1}
+
+
+def test_a_deck_that_joins_late_is_on_the_hubs_time(workdir):
+    """B is powered on again when A is at 5 s: its frame at its own 1 s is 6 s on the segment, A's at 6.5 s reaches
+    it at its 1.5 s, and before its hello it gets nothing."""
+    hub = hub_with(workdir, [])
+    hub.decks_wanted = 1
+    a, b = connect(workdir), None
+    try:
+        hub.poll(0.05)
+        send(a, LH.SYNC_HELLO, 0)
+        send(a, LH.SYNC_TIME, 0, struct.pack("<Q", 5_000_000_000))
+        read_msgs(hub, a, lambda ms: hub.started and any(c["promise"] for c in hub.clients.values()))
+        b = connect(workdir)
+        hub.poll(0.05)
+        send(a, LH.SYNC_FRAME, 5_000_000_000, prodj(MAC_A, 50000, 0x06))       # B has not said hello yet
+        read_msgs(hub, a, lambda ms: any(c["rx"] for c in hub.clients.values()))
+        send(b, LH.SYNC_HELLO, 0)
+        send(b, LH.SYNC_FRAME, 1_000_000_000, prodj(MAC_B, 50000, 0x06))
+        at_a = read_msgs(hub, a, lambda ms: any(k == LH.SYNC_FRAME for k, _, _ in ms))
+        send(a, LH.SYNC_FRAME, 6_500_000_000, prodj(MAC_A, 50001, 0x28))
+        at_b = read_msgs(hub, b, lambda ms: any(k == LH.SYNC_FRAME for k, _, _ in ms))
+    finally:
+        for deck in (a, b):
+            if deck:
+                deck.close()
+        hub.close()
+    frames = lambda ms: [t for k, t, _ in ms if k == LH.SYNC_FRAME]
+    assert frames(at_a) == [6_000_000_000] and frames(at_b) == [1_500_000_000]
+    assert [round(t, 1) for t, f in LH.read_pcap(workdir / "link.pcap") if f[6:12] == MAC_B] == [6.0]
 
 
 # ---- a deck switched off: its port's link down ------------------------------------------------------

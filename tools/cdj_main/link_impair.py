@@ -56,6 +56,16 @@ def l4(frame: bytes):
     return ("tcp" if frame[23] == 6 else "udp"), sp, dp
 
 
+def check_rule(rule: dict) -> None:
+    """ValueError or TypeError for a value the hub could not use later, while frames pass."""
+    for key in ("from", "to", "drop", "dup", "extra_ms", "min_len"):
+        float(rule.get(key, 0))
+    delay = rule.get("delay_ms", 0)
+    low, high = delay if isinstance(delay, list) else (delay, delay)
+    if not 0 <= float(low) <= float(high) or float(rule.get("extra_ms", 0)) < 0:
+        raise ValueError(f"rule {rule['name']}: a delay is [min, max] or one number, not negative")
+
+
 class ImpairHub(LH.SyncHub):
     def __init__(self, out: Path, listen: str, decks: int, rules_path: Path | None, seed: int):
         super().__init__(out, listen, decks, None, 0.0)
@@ -76,14 +86,16 @@ class ImpairHub(LH.SyncHub):
             return
         if m == self.rules_mtime:
             return
+        self.rules_mtime = m                # a bad file is reported once, not at every check
         try:
-            rules = list(json.loads(self.rules_path.read_text()).get("rules", []))
-        except (ValueError, OSError, AttributeError) as e:
+            rules = json.loads(self.rules_path.read_text()).get("rules", [])
+            for i, r in enumerate(rules):
+                r.setdefault("name", f"r{i}")
+                check_rule(r)
+        except (ValueError, TypeError, OSError, AttributeError) as e:
             self.event("rules-error", error=str(e))
             return
-        self.rules, self.rules_mtime = rules, m
-        for i, r in enumerate(self.rules):
-            r.setdefault("name", f"r{i}")
+        self.rules = rules
         self.event("rules", n=len(self.rules), names=[r["name"] for r in self.rules])
 
     def count(self, rule: dict, what: str) -> None:
@@ -138,6 +150,7 @@ class ImpairHub(LH.SyncHub):
     def message(self, conn, client, kind: int, t: int, payload: bytes) -> None:
         if kind != LH.SYNC_FRAME:
             return super().message(conn, client, kind, t, payload)
+        t += client.get("offset", 0)        # a deck that joined late counts from its own power-on (SyncHub.message)
         client["t"] = max(client["t"], t)
         client["promise"] = max(client["promise"], t)
         client["rx"] += 1
@@ -151,7 +164,7 @@ class ImpairHub(LH.SyncHub):
             return
         self.record(payload, f"deck{client['id']}", guest_ns=t)
         for other in list(self.clients):
-            if other is not conn:
+            if other is not conn and (not self.started or self.clients[other].get("joined")):
                 for stamp in self.plan(src, self.deck_of(other), t, payload):
                     self.send_frame(other, stamp, payload)
         reply = self.proxy_arp(payload)
