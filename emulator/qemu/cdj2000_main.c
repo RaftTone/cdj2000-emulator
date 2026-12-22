@@ -28,12 +28,15 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "target/sh4/cpu.h"
+#include "hw/core/cpu.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/tb-flush.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -5464,6 +5467,227 @@ static void cdj_main_stall_init(SuperHCPU *cpu)
             cdj_stress_seed);
 }
 
+/*
+ * CDJ_REPORT=1: at exit, every RTOS task's stack and how deep it went.
+ *
+ * The application in SDRAM holds one static record per task: {attribute, ?,
+ * entry, priority, stack size, stack base, name pointer}.  The RTOS fills a new
+ * task's stack with a byte of its own (the task id), so the lowest word that
+ * lost the fill is the deepest point the task reached in the run.  Some stacks
+ * start with "StackCheckArea", which the firmware's own checker compares.  The
+ * records are found by scanning, so a modified image is covered as the stock.
+ */
+static MemoryRegion *cdj_stack_sdram;
+static Notifier cdj_stack_exit;
+
+typedef struct CdjTask {
+    uint32_t base, len;             /* the stack, physical */
+    char name[41];
+} CdjTask;
+
+/* The NUL-terminated printable name at a P0/P1/P2 pointer, or NULL. */
+static const char *cdj_stack_name(const uint8_t *ram, uint64_t size,
+                                  uint32_t ptr)
+{
+    uint64_t o = (uint64_t)(ptr & 0x1fffffff) - SDRAM_BASE;
+    unsigned n;
+
+    for (n = 0; n <= 40 && o + n < size; n++) {
+        uint8_t c = ram[o + n];
+
+        if (c == 0) {
+            return n >= 2 ? (const char *)ram + o : NULL;
+        }
+        if (c < 32 || c >= 127) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* The task records in SDRAM, each stack once; how many were found. */
+static unsigned cdj_task_scan(const uint8_t *ram, uint64_t size,
+                              CdjTask *out, unsigned max)
+{
+    unsigned n = 0, i;
+    uint64_t at;
+
+    for (at = 0; at + 28 <= size && n < max; at += 4) {
+        uint32_t entry = ldl_le_p(ram + at + 8) & 0x1fffffff;
+        uint32_t prio = ldl_le_p(ram + at + 12);
+        uint32_t len = ldl_le_p(ram + at + 16);
+        uint32_t base = ldl_le_p(ram + at + 20) & 0x1fffffff;
+        const char *name;
+
+        if (len < 0x100 || len > 0x20000 || (len & 3) || (base & 3) ||
+            prio >= 64 || (entry & 1) ||
+            entry < SDRAM_BASE || entry >= SDRAM_BASE + size ||
+            base < SDRAM_BASE || base + len > SDRAM_BASE + size) {
+            continue;
+        }
+        name = cdj_stack_name(ram, size, ldl_le_p(ram + at + 24));
+        if (!name) {
+            continue;
+        }
+        for (i = 0; i < n && out[i].base != base; i++) {
+        }
+        if (i < n) {
+            continue;               /* a copy of a record already found */
+        }
+        out[n].base = base;
+        out[n].len = len;
+        pstrcpy(out[n].name, sizeof(out[n].name), name);
+        n++;
+    }
+    return n;
+}
+
+static void cdj_stack_report(Notifier *n, void *data)
+{
+    const uint8_t *ram = memory_region_get_ram_ptr(cdj_stack_sdram);
+    uint64_t size = memory_region_size(cdj_stack_sdram);
+    static CdjTask task[512];
+    unsigned ntask = cdj_task_scan(ram, size, task, ARRAY_SIZE(task)), t;
+
+    for (t = 0; t < ntask; t++) {
+        const char *name = task[t].name;
+        uint32_t base = task[t].base, len = task[t].len;
+        unsigned counts[256] = { 0 };
+        uint32_t fill, w, off, run, used;
+        bool check;
+
+        /* The fill: the most common nonzero word of one repeated byte. */
+        for (off = 0; off < len; off += 4) {
+            w = ldl_le_p(ram + base - SDRAM_BASE + off);
+            if (w && w == (w & 0xff) * 0x01010101u) {
+                counts[w & 0xff]++;
+            }
+        }
+        fill = 1;
+        for (w = 2; w < 256; w++) {
+            if (counts[w] > counts[fill]) {
+                fill = w;
+            }
+        }
+        check = !memcmp(ram + base - SDRAM_BASE, "StackCheckArea", 14);
+        if (counts[fill] < 2) {
+            info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                        "used     - (no fill)%s", name, base, len,
+                        check ? "  StackCheckArea ok" : "");
+            continue;
+        }
+        /* Below the fill only the check area and zeros; the run is intact. */
+        for (off = 0; ldl_le_p(ram + base - SDRAM_BASE + off) !=
+                      fill * 0x01010101u; off += 4) {
+        }
+        for (run = off; run < len &&
+             ldl_le_p(ram + base - SDRAM_BASE + run) == fill * 0x01010101u;
+             run += 4) {
+        }
+        used = len - run;
+        info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                    "used %5u left %5u fill %02x%s", name, base, len, used,
+                    run, fill, check ? "  StackCheckArea ok" : "");
+    }
+    if (ntask == 0) {
+        info_report("cdj2000-main: stack: no task records in SDRAM");
+    }
+}
+
+/*
+ * The task whose stack holds `sp`, NULL if none (an interrupt stack, or no
+ * application yet).  The records are scanned again on a miss, at most once a
+ * guest second, so a task started later is found.
+ */
+static const CdjTask *cdj_task_of(uint32_t sp)
+{
+    static CdjTask task[512];
+    static unsigned ntask;
+    static int64_t scanned = -NANOSECONDS_PER_SECOND;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned pass, i;
+
+    sp &= 0x1fffffff;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < ntask; i++) {
+            if (sp > task[i].base && sp <= task[i].base + task[i].len) {
+                return &task[i];
+            }
+        }
+        if (pass || !cdj_stack_sdram || now - scanned < NANOSECONDS_PER_SECOND) {
+            break;
+        }
+        scanned = now;
+        ntask = cdj_task_scan(memory_region_get_ram_ptr(cdj_stack_sdram),
+                              memory_region_size(cdj_stack_sdram), task,
+                              ARRAY_SIZE(task));
+    }
+    return NULL;
+}
+
+/* An SH-4 call ends 4 bytes before its return address: JSR, BSR or BSRF. */
+static bool cdj_is_return_address(CPUState *cs, uint32_t ra)
+{
+    uint8_t b[2];
+    uint16_t op;
+
+    if ((ra & 1) || ra < 4 || cpu_memory_rw_debug(cs, ra - 4, b, 2, false)) {
+        return false;
+    }
+    op = lduw_le_p(b);
+    return (op & 0xf0ff) == 0x400b || (op & 0xf000) == 0xb000 ||
+           (op & 0xf0ff) == 0x0003;
+}
+
+void cdj_main_caller(CdjCaller *c)
+{
+    CPUState *cs = current_cpu;
+    CPUSH4State *env;
+    uint64_t data[8] = { 0 };
+    const CdjTask *t;
+    uint32_t sp, top, w;
+    uint8_t b[4];
+
+    memset(c, 0, sizeof(*c));
+    pstrcpy(c->task, sizeof(c->task), "-");
+    if (!cs) {
+        return;                     /* not a CPU access: qtest, a DMA */
+    }
+    env = &SUPERH_CPU(cs)->env;
+    if (cpu_unwind_state_data(cs, cs->mem_io_pc, data)) {
+        c->pc = data[0];
+    }
+    c->pr = env->pr;
+    sp = env->gregs[15];
+    c->sp = sp;
+    t = cdj_task_of(sp);
+    top = sp + 2048;
+    if (t) {
+        pstrcpy(c->task, sizeof(c->task), t->name);
+        top = sp + (t->base + t->len - (sp & 0x1fffffff));
+    }
+    /*
+     * Saved return addresses on the stack, PR apart: the 3 nearest (the
+     * driver) and the 5 outermost (the code that asked for the read).
+     */
+    for (; sp < top; sp += 4) {
+        if (cpu_memory_rw_debug(cs, sp, b, 4, false)) {
+            break;
+        }
+        w = ldl_le_p(b);
+        if (w == c->pr || (c->ncalls && w == c->calls[c->ncalls - 1]) ||
+            !cdj_is_return_address(cs, w)) {
+            continue;
+        }
+        if (c->ncalls == ARRAY_SIZE(c->calls)) {
+            memmove(c->calls + 3, c->calls + 4, 4 * sizeof(c->calls[0]));
+            c->ncalls--;
+            c->skipped++;
+        }
+        c->calls[c->ncalls++] = w;
+    }
+}
+
 static void cdj2000_main_init(MachineState *machine)
 {
     MemoryRegion *system = get_system_memory();
@@ -5486,6 +5710,9 @@ static void cdj2000_main_init(MachineState *machine)
                            &error_fatal);
     cdj_sdram_fill(sdram, machine->ram_size);
     memory_region_add_subregion(system, SDRAM_BASE, sdram);
+    cdj_stack_sdram = sdram;
+    cdj_stack_exit.notify = cdj_stack_report;
+    cdj_add_exit_report(&cdj_stack_exit);
 
     /*
      * Word-wide device, so the unlock addresses are the usual 0x555/0x2aa and
